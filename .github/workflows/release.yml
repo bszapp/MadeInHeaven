@@ -25,8 +25,59 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  build-lkm:
+    name: Build LKM (${{ matrix.kmi }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20260313
+      options: --privileged
+    timeout-minutes: 30
+    steps:
+      # The upstream repository uses Git's SHA-256 object format.
+      - name: Check out the requested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git init --object-format=sha256 .
+          git config --local url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Fetch KMSDK dependencies and build LKM
+        run: |
+          set -eu
+          sh ./kern/scripts/fetch-deps.sh
+          make -C kern clean VER="${{ matrix.kmi }}" 2>/dev/null || true
+          make -C kern KDIR="/opt/ddk/kdir/${{ matrix.kmi }}" VER="${{ matrix.kmi }}"
+          test -s "kern/out/${{ matrix.kmi }}/madeinheaven.ko"
+
+      - name: Upload LKM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lkm-${{ matrix.kmi }}
+          path: kern/out/${{ matrix.kmi }}/madeinheaven.ko
+          if-no-files-found: error
+          retention-days: 7
+
   build:
     name: Build builder.sh and catch.sh
+    needs: build-lkm
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -44,6 +95,22 @@ jobs:
           git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Download prebuilt LKM artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lkm-*
+          path: kern/out
+
+      - name: Arrange LKM artifacts by KMI
+        run: |
+          set -euo pipefail
+          for dir in kern/out/lkm-*; do
+            kmi=${dir##*/lkm-}
+            mkdir -p "kern/out/${kmi}"
+            mv "${dir}/madeinheaven.ko" "kern/out/${kmi}/madeinheaven.ko"
+            rmdir "${dir}"
+          done
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -71,7 +138,9 @@ jobs:
         run: |
           set -euo pipefail
           sh -n ./build.sh
-          sh ./build.sh
+          sh -n ./kern/scripts/fetch-deps.sh
+          sh -n ./kern/scripts/build-ddkk.sh
+          sh ./build.sh --skip-lkm-build
           test -s build/outputs/builder.sh
           test -s build/outputs/catch.sh
 

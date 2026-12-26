@@ -1,14 +1,32 @@
 #!/usr/bin/env python3
-"""Compile the target-specific module using only inputs collected for that kernel."""
+"""Build the MadeInHeaven kernel module across supported GKI 2.0 KMIs."""
 import argparse
+import os
 import pathlib
 import re
 import struct
 import subprocess
 
+SUPPORTED_TARGETS = (
+    "android12-5.10",
+    "android13-5.10",
+    "android13-5.15",
+    "android14-5.15",
+    "android14-6.1",
+    "android15-6.6",
+    "android16-6.12",
+)
+UNSUPPORTED_TEST_TARGETS = (
+    "android17-6.18-kg5",
+    "android17-6.18-kg6",
+)
+ALL_KNOWN_TARGETS = SUPPORTED_TARGETS + UNSUPPORTED_TEST_TARGETS
+KERN_DEPS = ("KallRecon", "Type_info", "HooKern", "KernCall")
+
 
 def sections(path):
-    data = path.read_bytes()
+    """Return mapping of ELF section name to (header tuple, raw bytes)."""
+    data = pathlib.Path(path).read_bytes()
     header = struct.unpack_from("<16sHHIQQQIHHHHHH", data)
     offset, size, count, string_index = header[6], header[11], header[12], header[13]
     records = [struct.unpack_from("<IIQQQQIIQQ", data, offset + i * size) for i in range(count)]
@@ -21,169 +39,111 @@ def sections(path):
     return result
 
 
-def run(command, **kwargs):
-    subprocess.run([str(value) for value in command], check=True, **kwargs)
+def target_from_release(release):
+    """Map uname -r release string to a supported DDK KMI target."""
+    if not release or not release.isascii():
+        raise ValueError("invalid kernel release string")
+    kv_match = re.match(r"^(\d+\.\d+)(?:\.\d+)?(?:\S*)?-(android\d+)(?:-|$)", release)
+    if not kv_match:
+        raise ValueError(f"unsupported kernel release format: {release}")
+    kv, atv = kv_match.group(1), kv_match.group(2)
+    target = f"{atv}-{kv}"
+    if target == "android17-6.18":
+        raise ValueError("android17-6.18 is unsupported (dual sp_el0/tpidrro_el0 KMI ABI break)")
+    if release.endswith("-16k"):
+        raise ValueError(f"16k page size kernel ({target}-16k) is not bundled")
+    if target not in SUPPORTED_TARGETS:
+        raise ValueError(f"unsupported kernel KMI: {target} (from {release})")
+    return target
+
+
+def major_minor_from_release(release):
+    """Extract '<major>.<minor>' prefix from uname -r or vermagic."""
+    m = re.match(r"^(\d+\.\d+)", release)
+    if not m:
+        raise ValueError(f"cannot parse kernel version: {release}")
+    return m.group(1)
+
+
+def module_path(target, kern_dir=None):
+    """Return output .ko path for a DDK target."""
+    if kern_dir is None:
+        kern_dir = pathlib.Path(__file__).resolve().parent.parent / "kern"
+    return pathlib.Path(kern_dir) / "out" / target / "madeinheaven.ko"
+
+
+def ensure_deps(kern_dir):
+    """Ensure KMSDK dependencies are fetched before building."""
+    deps_dir = pathlib.Path(kern_dir) / "deps"
+    if all((deps_dir / name).is_dir() for name in KERN_DEPS):
+        return
+    subprocess.run(["sh", str(pathlib.Path(kern_dir) / "scripts" / "fetch-deps.sh")],
+                   cwd=kern_dir, check=True)
+
+
+def build_target(target, kern_dir=None, kdir=None, registry=None, image=None):
+    """Build madeinheaven.ko for one target via local KDIR or DDK container."""
+    if kern_dir is None:
+        kern_dir = pathlib.Path(__file__).resolve().parent.parent / "kern"
+    kern_dir = pathlib.Path(kern_dir).resolve()
+    if kdir is not None:
+        kdir = str(pathlib.Path(kdir).resolve())
+        subprocess.run(["make", "-C", str(kern_dir), "clean", f"VER={target}"],
+                       check=False)
+        subprocess.run(["make", "-C", str(kern_dir), f"KDIR={kdir}", f"VER={target}"],
+                       check=True)
+    else:
+        ensure_deps(kern_dir)
+        env = os.environ.copy()
+        if registry:
+            env["DDK_REGISTRY"] = registry
+        if image:
+            env["DDK_IMAGE"] = image
+        subprocess.run(["sh", str(kern_dir / "scripts" / "build-ddkk.sh"), target],
+                       cwd=kern_dir, env=env, check=True)
+    ko = module_path(target, kern_dir)
+    if not ko.is_file() or ko.stat().st_size == 0:
+        raise RuntimeError(f"missing built kernel module: {ko}")
+    return ko
 
 
 def build_kernel(args):
+    """Build one or all configured LKM targets."""
     source = pathlib.Path(__file__).resolve().parent.parent
-    output = args.build.resolve() / "kernel"
-    output.mkdir(parents=True, exist_ok=True)
-    module_output = output / "madeinheaven.ko"
-    module_output.unlink(missing_ok=True)
-    headers = args.headers.resolve()
-    config = dict(re.findall(r"^#define (CONFIG_\w+) (\S+)",
-                             (headers / "include/generated/autoconf.h").read_text(),
-                             re.MULTILINE))
-    required = ("CONFIG_ARM64_MODULE_PLTS", "CONFIG_CFI_CLANG",
-                "CONFIG_LTO_CLANG_FULL", "CONFIG_SHADOW_CALL_STACK",
-                "CONFIG_ARM64_BTI_KERNEL", "CONFIG_ARM64_PTR_AUTH")
-    if any(config.get(name) != "1" for name in required):
-        raise RuntimeError("This time backend requires the listed ARM64 CFI/LTO/PAC kernel features")
-    includes = [headers / item for item in (
-        "arch/arm64/include", "arch/arm64/include/generated", "include",
-        "arch/arm64/include/uapi", "arch/arm64/include/generated/uapi", "include/uapi",
-        "include/generated/uapi")]
-    flags = ["--target=aarch64-linux-gnu", "-nostdinc", "-D__KERNEL__", "-DMODULE",
-             "-include", headers / "include/linux/kconfig.h",
-             "-include", headers / "include/linux/compiler_types.h",
-             '-DKBUILD_MODNAME="madeinheaven"', '-DKBUILD_MODFILE="madeinheaven"',
-             '-DKBUILD_BASENAME="madeinheaven"', '-D__KBUILD_MODNAME=kmod_madeinheaven',
-             "-O2", "-g", "-std=gnu89", "-fno-strict-aliasing", "-fno-common",
-             "-fno-pic", "-fno-PIE", "-fshort-wchar", "-mno-outline-atomics",
-             "-fno-delete-null-pointer-checks", "-fno-strict-overflow",
-             "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
-             "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls",
-             "-mgeneral-regs-only", "-mbranch-protection=pac-ret+leaf+bti",
-             "-ffixed-x18", "-fsanitize=shadow-call-stack",
-             "-Wno-address-of-packed-member", "-Wno-gnu-variable-sized-type-not-at-end",
-             "-Wno-unused-value", "-Wno-pointer-sign",
-             "-Werror=implicit-function-declaration", "-Werror=return-type"]
-    flags += ["-fstack-protector-strong" if config.get("CONFIG_STACKPROTECTOR_STRONG") == "1"
-              else "-fno-stack-protector"]
-    if config.get("CONFIG_STACKPROTECTOR_PER_TASK") == "1":
-        offsets = (headers / "include/generated/asm-offsets.h").read_text()
-        canary = re.search(r"^#define TSK_STACK_CANARY (\d+)", offsets, re.MULTILINE)
-        if not canary:
-            raise RuntimeError("No per-task stack canary offset in kernel headers")
-        flags += ["-mstack-protector-guard=sysreg", "-mstack-protector-guard-reg=sp_el0",
-                  "-mstack-protector-guard-offset=" + canary.group(1)]
-    flags += ["-isystem", args.resource_dir]
-    for include in includes:
-        flags += ["-I", include]
-    for directory in ("src/kernel", "src/ui", "src/audio"):
-        flags += ["-I", source / directory]
-    mode = args.mode
-    if mode == "vdso":
-        if config.get("CONFIG_KRETPROBES") != "1":
-            raise RuntimeError("vDSO shadow mode requires CONFIG_KRETPROBES")
-        if args.gate_profile is None:
-            raise ValueError("vDSO mode requires --gate-profile")
-        flags += ["-include", args.gate_profile]
-        backend = "madeinheaven.c"
-    else:
-        backend = "diagnostic.c"
-        if mode == "observe-clocks":
-            if config.get("CONFIG_KPROBES") != "1":
-                raise RuntimeError("Clock observation requires CONFIG_KPROBES")
-            flags += ["-DMADEINHEAVEN_OBSERVE_CLOCKS=1"]
-    cfi_flags = ["-flto", "-fsanitize=cfi", "-fvisibility=hidden", "-fno-sanitize-blacklist",
-                 "-fsanitize-cfi-cross-dso", "-fno-sanitize-cfi-canonical-jump-tables"]
-    if config.get("CONFIG_UBSAN_TRAP") != "1":
-        cfi_flags += ["-ftrap-function=__ubsan_handle_cfi_check_fail_abort"]
-    run([args.clang, *flags, *cfi_flags, "-c", source / "src/kernel" / backend,
-         "-o", output / "madeinheaven.bc"])
-    module_source = output / "madeinheaven.mod.c"
-    module_source.write_text('''#define INCLUDE_VERMAGIC
-#include <linux/module.h>
-#include <linux/vermagic.h>
-#include <linux/build-salt.h>
-BUILD_SALT;
-MODULE_INFO(vermagic, VERMAGIC_STRING);
-MODULE_INFO(name, "madeinheaven");
-MODULE_INFO(depends, "");
-extern int init_module(void);
-extern void cleanup_module(void);
-__visible __used struct module __this_module
-__section(".gnu.linkonce.this_module") = {
-    .name = "madeinheaven",
-    .init = init_module,
-    .exit = cleanup_module,
-    .arch = MODULE_ARCH_INIT,
-};
-''', encoding="ascii")
-    # Kbuild excludes CFI from the generated module descriptor.
-    run([args.clang, *flags, "-c", module_source, "-o", output / "madeinheaven.mod.o"])
-    run([args.linker, "-r", "--lto-O2", output / "madeinheaven.bc",
-         "-o", output / "madeinheaven.unversioned.o"])
-    undefined = {"module_layout"}
-    defined = set()
-    for object_name in ("madeinheaven.unversioned.o", "madeinheaven.mod.o"):
-        sec = sections(output / object_name)
-        string_data = sec[".strtab"][1]
-        for record in struct.iter_unpack("<IBBHQQ", sec[".symtab"][1]):
-            if not record[0]:
-                continue
-            name = string_data[record[0]:].split(b"\0", 1)[0].decode()
-            if record[3] == 0:
-                undefined.add(name)
-            elif record[1] >> 4 in (1, 2):
-                defined.add(name)
-    undefined -= defined
-    version_records = []
-    export_crcs = {}
-    for line in args.symvers.read_text().splitlines():
-        fields = line.split()
-        if len(fields) < 4 or fields[2] != "vmlinux":
+    kern_dir = source / "kern"
+    if args.kdir is not None:
+        ver = args.ver or (args.targets[0] if args.targets and len(args.targets) == 1 else None)
+        if not ver:
+            raise SystemExit("--kdir requires --ver or a single --target")
+        ko = build_target(ver, kern_dir=kern_dir, kdir=args.kdir)
+        print(ko)
+        return
+    targets = list(dict.fromkeys(args.targets)) if args.targets else list(SUPPORTED_TARGETS)
+    for target in targets:
+        ko = module_path(target, kern_dir)
+        if not args.force and ko.is_file() and ko.stat().st_size > 0:
+            print(f"cached: {ko}")
             continue
-        crc, name = int(fields[0], 16), fields[1]
-        if name in export_crcs and export_crcs[name] != crc:
-            raise RuntimeError("Conflicting export CRCs: " + name)
-        export_crcs[name] = crc
-    print("Loaded target export CRCs:", len(export_crcs))
-    missing = sorted(undefined - export_crcs.keys())
-    if missing:
-        raise RuntimeError("Imports missing from target kernel; no module produced: "
-                           + ", ".join(missing))
-    for name in sorted(undefined):
-        version_records.append('{ 0x%x, "%s" },' % (export_crcs[name] & 0xffffffff, name))
-    version_source = output / "versions.c"
-    version_source.write_text('''struct version { unsigned long crc; char name[56]; };
-const struct version versions[] __attribute__((section("__versions"), used)) = {
-''' + "\n".join(version_records) + "\n};\n", encoding="ascii")
-    run([args.clang, "--target=aarch64-linux-gnu", "-c", version_source,
-         "-o", output / "versions.o"])
-    linker_script = output / "module.lds"
-    run([args.clang, *flags, "-D__ASSEMBLY__", "-E", "-P", "-x", "assembler-with-cpp",
-         source / "src/kernel/module.lds.S", "-o", linker_script])
-    run([args.linker, "-r", "--build-id=sha1", "-T", linker_script,
-         output / "madeinheaven.unversioned.o", output / "madeinheaven.mod.o",
-         output / "versions.o", "-o", module_output])
-    module_sections = sections(module_output)
-    for name in (".note.Linux", ".note.gnu.build-id"):
-        record = module_sections.get(name, (None, b""))[0]
-        if record is None or record[1] != 7 or not record[2] & 2 or not record[5]:
-            module_output.unlink()
-            raise RuntimeError("Missing allocated SHT_NOTE section: " + name)
-    print("Allocated module notes: .note.Linux, .note.gnu.build-id")
-    print("Versioned imports:", ", ".join(sorted(undefined)))
-    print("Diagnostic build only; this does not establish load safety.")
-    print(module_output)
+        ko = build_target(target, kern_dir=kern_dir, registry=args.registry, image=args.image)
+        print(ko)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    kernel = commands.add_parser("kernel", help="build from the current kernel's collected inputs")
-    for arg in ("build","headers","symvers","resource-dir"):
-        kernel.add_argument("--"+arg, type=pathlib.Path, required=True)
-    for arg in ("clang","linker"):
-        kernel.add_argument("--"+arg, required=True)
-    kernel.add_argument("--gate-profile", type=pathlib.Path)
-    mode = kernel.add_mutually_exclusive_group()
-    mode.add_argument("--diagnostic", dest="mode", action="store_const", const="diagnostic")
-    mode.add_argument("--observe-clocks", dest="mode", action="store_const", const="observe-clocks")
-    kernel.set_defaults(mode="vdso")
+    kernel = commands.add_parser("kernel", help="build kern/ LKM for supported GKI targets")
+    kernel.add_argument("--target", dest="targets", action="append", choices=ALL_KNOWN_TARGETS,
+                        help="target GKI KMI to build (default: all supported GKI targets)")
+    kernel.add_argument("--all", action="store_true",
+                        help="build all supported GKI targets")
+    kernel.add_argument("--force", action="store_true",
+                        help="rebuild even if kern/out/<target>/madeinheaven.ko exists")
+    kernel.add_argument("--kdir", type=pathlib.Path,
+                        help="build directly against a prepared kernel header tree")
+    kernel.add_argument("--ver", choices=ALL_KNOWN_TARGETS,
+                        help="target name when building with --kdir")
+    kernel.add_argument("--registry", help="override DDK Docker image registry")
+    kernel.add_argument("--image", help="override full DDK Docker image")
     build_kernel(parser.parse_args())
 
 

@@ -12,7 +12,7 @@ case "$0" in
     *) self="$PWD/$0" ;;
 esac
 export MIH_BUILDER_PATH="$self"
-echo '[1/4] Unpacking the offline builder...'
+echo '[1/3] Unpacking the installer capsule...'
 d=$("$tb" mktemp -d /data/local/tmp/mih-builder.XXXXXXXX)
 trap '"$tb" rm -rf "$d"' EXIT
 "$tb" tail -c +@OFFSET@ -- "$self" > "$d/bundle.tar.gz"
@@ -20,7 +20,7 @@ got=$("$tb" sha256sum "$d/bundle.tar.gz")
 [ "${got%% *}" = "@SHA256@" ] || { echo 'Builder archive is corrupt' >&2; exit 3; }
 "$tb" tar -xzf "$d/bundle.tar.gz" -C "$d"
 "$tb" rm "$d/bundle.tar.gz"
-export PYTHONHOME="$d/python" PYTHONPATH="$d/python-vendor" PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+export PYTHONHOME="$d/python" PYTHONPATH="" PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 export LD_LIBRARY_PATH="$d/python/lib"
 export TMPDIR="$d"
 set -o pipefail
