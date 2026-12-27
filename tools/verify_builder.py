@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import io
+import json
+import lzma
 from pathlib import Path
 import re
 import struct
@@ -10,7 +12,7 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from build import SUPPORTED_TARGETS
+from profiles import profile
 
 
 def open_capsule(path):
@@ -51,22 +53,38 @@ def main():
     a = p.parse_args()
     with open_capsule(a.artifact) as tf:
         names = tf.getnames()
-        for name in ("bin/mih-python", "bin/loader-template"):
+        spec = json.load(tf.extractfile("profile.json"))
+        target = spec["kmi"]
+        if spec != profile(target) or a.artifact.name != f"{target}-builder.sh":
+            raise ValueError("builder name and KMI profile disagree")
+        for name in ("bin/mih-python", "bin/loader-template", "bin/qemu-x86_64", "bin/lz4"):
             data = tf.extractfile(name).read()
-            assert arch(data) == 183
-            assert interp(data) == b"/system/bin/linker64"
-        for target in SUPPORTED_TARGETS:
-            ko_name = f"kmi/{target}/madeinheaven.ko"
-            assert ko_name in names, f"missing module {ko_name}"
-            ko = tf.extractfile(ko_name).read()
-            assert arch(ko) == 183
-            assert elf_type(ko) == 1
-        assert not any("/termux/" in n or "/elf_tests/" in n for n in names)
-        assert all(n in names for n in (
-            "builder/device_build.py", "scripts/build.py", "python/lib/libpython3.14.so"))
+            assert arch(data) == 183 and tf.getmember(name).mode & 0o100
+            assert interp(data) == (None if name.endswith("qemu-x86_64") else b"/system/bin/linker64")
+        expected = {f"llvm/{name}.xz" for name in spec["files"]}
+        assert {n for n in names if n.startswith("llvm/")} == expected | {"llvm/resource.tar.xz"}
+        for name in expected:
+            with lzma.LZMAFile(tf.extractfile(name)) as binary:
+                assert arch(binary.read(128)) == 62
+        with tarfile.open(fileobj=tf.extractfile("llvm/resource.tar.xz"), mode="r:xz") as headers:
+            assert "stddef.h" in headers.getnames()
+        assert not any(n.endswith(".ko") or "/termux/" in n or "/elf_tests/" in n for n in names)
+        required = {
+            "builder/device_build.py", "builder/runtime_prefix.sh", "builder/selfextract.py",
+            "scripts/profiles.py", "scripts/device_kernel.py", "scripts/target_inputs.py",
+            "scripts/clock_abi.py", "python/lib/libpython3.14.so", "python-vendor/elftools/elf/elffile.py",
+            "python-vendor/vmlinux_to_elf/core/elf_symbolizer.py", "src/kernel/madeinheaven.c",
+            "src/kernel/module.lds.S", "src/kernel/vdso_shadow.h", "src/kernel/clock_compat.h",
+            "src/kernel/device_compat.h", "src/audio/audio_service_compat.h", "src/ui/ui_lifecycle.h",
+        }
+        for lib in ("ld-linux-x86-64.so.2", "libc.so.6", "libpthread.so.0", "librt.so.1",
+                    "libdl.so.2", "libm.so.6", "libz.so.1", "libgcc_s.so.1"):
+            required.add("x86-runtime/lib/x86_64-linux-gnu/" + lib)
+        if missing := required.difference(names):
+            raise ValueError(f"missing builder inputs: {sorted(missing)}")
         if a.extract:
             tf.extractall(a.extract, filter="data")
-        print(f"{len(names)} members; archive, KMI modules, and native executables verified")
+        print(f"{len(names)} members; {target} source, toolchain and executables verified")
 
 
 if __name__ == "__main__":

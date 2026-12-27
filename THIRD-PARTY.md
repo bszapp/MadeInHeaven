@@ -4,13 +4,15 @@ The offline builder incorporates the following assets. Exact downloaded file URL
 
 - CPython for Android 3.14.11, PSF license; official release and source:
   https://www.python.org/downloads/release/python-31411/ .
-- AOSP Clang/LLD r416183b (12.0.5 build 7284624), libc++ and resources (Apache 2.0 with LLVM
-  exception), plus libxml2 (MIT). The four runtime files and builtin include tree come directly from the
-  AOSP Android 12 release commit recorded in builder/assets.json:
-  https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/3f17560d9bd078537f29294c2bcf80b591821a09/clang-r416183b/ .
-  Gitiles transmits single blobs in Base64; build verifies the decoded file.
-  Toolchain sources:
-  https://android.googlesource.com/toolchain/llvm-project/+/c935d99d7cf2016289302412d708641d52d2f7ee/ .
+- AOSP Clang/LLD, libc++ and builtin headers (Apache 2.0 with LLVM exception), plus libxml2 (MIT).
+  Each builder contains the toolchain selected by its profile.json. The build checks SHA-256
+  for each decoded Gitiles file and for the contents of the builtin header tree.
+  [LLVM sources](https://android.googlesource.com/toolchain/llvm-project/)
+  - android12-5.10 uses [r416183b](https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/3f17560d9bd078537f29294c2bcf80b591821a09/clang-r416183b/) ([LLVM 12 source revision](https://android.googlesource.com/toolchain/llvm-project/+/c935d99d7cf2016289302412d708641d52d2f7ee/)).
+  - android13-5.10 and android13-5.15 use [r450784e](https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/425c8149f17c8d9914bf690b4d5abe45a13fb993/clang-r450784e/).
+  - android14-5.15 and android14-6.1 use [r487747c](https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/425c8149f17c8d9914bf690b4d5abe45a13fb993/clang-r487747c/).
+  - android15-6.6 uses [r510928](https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/921f6da692b1ffc96a0daa7e741373f0089d40b0/clang-r510928/).
+  - android16-6.12 uses [r536225](https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/2d4dcbff7cb42f360f368bacf51cfe711fd1cb0f/clang-r536225/).
 - Debian Bookworm QEMU 7.2 (GPL-2.0 and other component licenses), glibc 2.36 (LGPL and other),
   GCC libgcc (GPL with Runtime Library Exception), zlib:
   https://sources.debian.org/src/qemu/ ,

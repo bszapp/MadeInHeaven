@@ -1,8 +1,12 @@
-"""Select and package the matching prebuilt KMI module on Android."""
+"""Build and package a module from the running Android kernel inputs."""
 import argparse
 import gzip
 import hashlib
 import io
+import json
+import lzma
+import shlex
+import subprocess
 import os
 from pathlib import Path
 import re
@@ -11,19 +15,21 @@ import struct
 import sys
 import tarfile
 import tempfile
+import time
 import zlib
 
 from selfextract import write
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from build import SUPPORTED_TARGETS, major_minor_from_release, sections, target_from_release
+from device_kernel import sections
+from profiles import profile, target_from_release
 
 TRAILER = struct.Struct("<8sIIII72s")
 MAGIC = b"MIHKOv1\0"
 
 
-def verify_module(module, release):
+def verify_module(module, release, *, exact=False):
     """Verify ELF type, module name, and vermagic kernel family match."""
     data = Path(module).read_bytes()
     if data[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<HH", data, 16) != (1, 183):
@@ -31,8 +37,10 @@ def verify_module(module, release):
     fields = sections(module)[".modinfo"][1].split(b"\0")
     if b"name=madeinheaven" not in fields:
         raise ValueError("kernel module is not madeinheaven")
-    mm = major_minor_from_release(release).encode("ascii")
-    prefix = b"vermagic=" + mm + b"."
+    # The independent DDK inspection helper accepts a family. Device packaging
+    # always requires the complete uname string, including the vendor suffix.
+    version = release if exact else ".".join(release.split(".")[:2])
+    prefix = b"vermagic=" + version.encode("ascii") + (b" " if exact else b".")
     if sum(f.startswith(prefix) for f in fields) != 1:
         raise ValueError(f"module vermagic does not match kernel {release}")
     return data
@@ -42,7 +50,7 @@ def make_installer(root, module, release, work, output):
     """Pack loader-template + compressed .ko + MIHKOv1 trailer into 天堂制造.sh."""
     if not release or not release.isascii() or len(release) > 64:
         raise ValueError("unsupported target release")
-    raw = verify_module(module, release)
+    raw = verify_module(module, release, exact=True)
     runtime = Path(root) / "bin" / "loader-template"
     template = runtime.read_bytes()
     if template[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<HH", template, 16) != (3, 183):
@@ -114,30 +122,94 @@ def output_beside_builder(script):
     return Path(script).absolute().parent / "天堂制造.sh"
 
 
+def prepare_compiler(root,work,files):
+    """Stream-expand only the pinned toolchain; the phone never fetches files."""
+    source=root/"llvm"
+    target=work/"packed-compiler"
+    target.mkdir()
+    for name in files:
+        print(f"[3/4] Decompressing {name}", flush=True)
+        output=target/name
+        with lzma.open(source/(name+".xz"),"rb") as src,output.open("wb") as out:
+            shutil.copyfileobj(src,out,1<<20)
+        output.chmod(0o700 if name in files[:2] else 0o644)
+        print(f"[3/4] OK {name} ({output.stat().st_size / (1 << 20):.1f} MiB)", flush=True)
+    (target/"ld.lld").symlink_to("lld")
+    resource=target/"resource"
+    resource.mkdir()
+    print("[3/4] Unpacking Clang resource headers", flush=True)
+    with tarfile.open(source/"resource.tar.xz","r:xz") as tf:
+        tf.extractall(resource,filter="data")
+    return target
+
+
+def compiler_wrappers(root,work,llvm,compiler):
+    rt=root/"x86-runtime"
+    path=":".join(map(str,(llvm,rt/"lib/x86_64-linux-gnu",rt/"usr/lib/x86_64-linux-gnu")))
+    loader=rt/"lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+    out=[]
+    for program in (compiler,"ld.lld"):
+        p=work/program
+        inner=[str(root/"bin"/"qemu-x86_64"),str(loader),"--library-path",path,str(llvm/program)]
+        if program==compiler:
+            inner+=["-fintegrated-cc1"]
+        p.write_text("#!/system/bin/sh\nexec "+shlex.join(inner)+' "$@"\n')
+        p.chmod(0o700)
+        out.append(str(p))
+    return out
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--module", type=Path, help="override bundled KMI module with custom .ko")
-    p.add_argument("--probe", action="store_true", help="detect KMI and verify bundled module only")
+    p.add_argument("--probe", action="store_true", help="derive device inputs without compiling")
+    p.add_argument("--headers", type=Path, help="matching kheaders archive or kheaders.ko")
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--boot", type=Path, help="matching boot image instead of the active slot")
+    source.add_argument("--vmlinux", type=Path, help="matching unstripped kernel ELF")
     args = p.parse_args()
-    release = os.uname().release
     if os.geteuid() != 0 or os.uname().machine != "aarch64":
         p.error("run in ARM64 Android root shell")
-    target, module = select_module(ROOT, release, args.module)
-    verify_module(module, release)
-    print(f"[2/3] Selected KMI {target} for kernel {release}", flush=True)
-    if args.probe:
-        print(module)
-        return
-    self_path = os.environ["MIH_BUILDER_PATH"]
-    output = output_beside_builder(self_path)
-    print("[3/3] Packing the target installer...", flush=True)
-    with tempfile.TemporaryDirectory(prefix="stage3-") as t:
-        digest = make_installer(ROOT, module, release, Path(t), output)
+    release = os.uname().release
+    target = target_from_release(release)
+    spec = profile(target)
+    if json.loads((ROOT / "profile.json").read_text()) != spec:
+        p.error(f"kernel {release} requires {target}-builder.sh")
+    output = output_beside_builder(os.environ["MIH_BUILDER_PATH"])
+    print(f"[2/4] Reading {release} inputs for {target}", flush=True)
+    os.environ["MIH_EMBEDDED_LZ4"] = str(ROOT / "bin/lz4")
+    with tempfile.TemporaryDirectory(prefix="stage3-") as tmp:
+        work = Path(tmp)
+        collect = [sys.executable, ROOT / "scripts/target_inputs.py", "--work", work]
+        for name in ("boot", "headers", "vmlinux"):
+            value = getattr(args, name)
+            if value:
+                collect.extend(("--" + name, value.absolute()))
+        started = time.monotonic()
+        subprocess.run(collect, check=True)
+        print(f"[2/4] Inputs ready ({time.monotonic()-started:.1f}s)", flush=True)
+        if args.probe:
+            return
+        print(f"[3/4] Compiling with {spec['revision']}", flush=True)
+        started = time.monotonic()
+        llvm = prepare_compiler(ROOT, work, spec["files"])
+        clang, lld = compiler_wrappers(ROOT, work, llvm, spec["files"][0])
+        print("[3/4] Checking Clang version", flush=True)
+        compiler = subprocess.check_output([clang, "--version"], text=True)
+        if not re.search(rf"clang version {spec['major']}\.", compiler):
+            raise ValueError("unexpected compiler version in capsule")
+        subprocess.run([sys.executable, ROOT / "scripts/device_kernel.py", "kernel",
+                        "--build", work, "--headers", work / "headers",
+                        "--clang", clang, "--linker", lld, "--resource-dir", llvm / "resource",
+                        "--symvers", work / "target.symvers",
+                        "--gate-profile", work / "vdso_gate_profile.h"], check=True)
+        print(f"[3/4] Module ready ({time.monotonic()-started:.1f}s)", flush=True)
+        print("[4/4] Verifying module and packing installer...", flush=True)
+        digest = make_installer(ROOT, work / "kernel/madeinheaven.ko", release, work, output)
+        print("[4/4] Installer verified. Cleaning temporary work directory", flush=True)
     print(f"{output}\nKernel: {release}\nKMI: {target}\nSHA-256: {digest}")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError, lzma.LZMAError) as e:
         sys.exit(f"Build failed; no new installer: {e}")

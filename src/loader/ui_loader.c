@@ -171,7 +171,7 @@ int main(int argc, char **argv)
     const char *domain = "u:r:ksu:s0";
     const char *label = "u:object_r:madeinheaven_audio_device:s0";
     char number[32], command[96];
-    char *arguments[] = { argv[0], number, "/dev/libmadeinheaven_ui-105.so", NULL, NULL };
+    char *arguments[] = { argv[0], number, "/dev/libmadeinheaven_ui-106.so", NULL, NULL };
     pid_t system, audio, backend;
     int fd, result;
     bool start, unload;
@@ -196,9 +196,9 @@ int main(int argc, char **argv)
     }
     if (start) {
         if (!audio) { fprintf(stderr, "audioserver not found\n"); return 1; }
-        if (cm_install_file(CM_UI_HOME "libmadeinheaven_ui-105.so", "/dev/libmadeinheaven_ui-105.so",
+        if (cm_install_file(CM_UI_HOME "libmadeinheaven_ui-106.so", "/dev/libmadeinheaven_ui-106.so",
                              "u:object_r:system_lib_file:s0", 0444) ||
-            cm_install_file(CM_UI_HOME "madeinheaven-ui-105.dex", "/dev/madeinheaven-ui-105.dex",
+            cm_install_file(CM_UI_HOME "madeinheaven-ui-106.dex", "/dev/madeinheaven-ui-106.dex",
                              "u:object_r:system_file:s0", 0444) ||
             cm_install_file(CM_UI_HOME "libmadeinheaven_audio-67.so", "/dev/madeinheaven_audio-67.so",
                              "u:object_r:system_lib_file:s0", 0444)) return 1;

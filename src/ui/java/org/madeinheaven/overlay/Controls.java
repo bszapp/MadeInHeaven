@@ -53,6 +53,8 @@ public final class Controls {
     private Vibrator haptics;
     private HandlerThread hapticThread;
     private Handler hapticHandler;
+    private HandlerThread timerThread;
+    private Handler timerHandler;
     private Object service, lock, display, token, surface, parent;
     private boolean hiddenFromCapture = false;
     private int layer = Integer.MAX_VALUE - 1;
@@ -122,11 +124,7 @@ public final class Controls {
         handler.postAtFrontOfQueue(() -> {
             Controls controls = new Controls();
             instance = controls;
-            try {
-                int result = registerThread();
-                if (result != 0) throw new IllegalStateException("physical thread: " + result);
-                controls.install();
-            } catch (Throwable error) { controls.fail(error); }
+            try { controls.startTimer(); } catch (Throwable error) { controls.fail(error); }
         });
     }
     public static synchronized void stop() {
@@ -138,6 +136,44 @@ public final class Controls {
             handler = null; thread = null;
             if (old != null) old.quitSafely();
         });
+    }
+
+    // WindowManager, ViewRoot and the vibrator must share system_server's uptime.
+    // Only this private queue uses physical uptime. Cross-clock messages use when=0.
+    private void startTimer() {
+        final Handler ui = handler;
+        timerThread = new HandlerThread("MadeInHeavenTimer");
+        timerThread.start();
+        timerHandler = new Handler(timerThread.getLooper());
+        timerHandler.postAtFrontOfQueue(() -> {
+            if (stopped) return;
+            try {
+                int result = registerThread();
+                if (result != 0) throw new IllegalStateException("physical timer: " + result);
+            } catch (Throwable error) {
+                ui.postAtFrontOfQueue(() -> { if (!stopped) fail(error); });
+                return;
+            }
+            ui.postAtFrontOfQueue(() -> {
+                if (stopped) return;
+                try { install(); } catch (Throwable error) { fail(error); }
+            });
+        });
+    }
+
+    private void atPhysicalTime(long deadline, Handler destination, Runnable action) {
+        if (stopped) return;
+        if (Thread.currentThread() != timerThread) {
+            timerHandler.postAtFrontOfQueue(() -> atPhysicalTime(deadline, destination, action));
+            return;
+        }
+        long remaining = deadline - physicalNanos();
+        if (remaining > 0) {
+            timerHandler.postDelayed(() -> atPhysicalTime(deadline, destination, action),
+                (remaining + 999999L) / 1000000L);
+        } else {
+            destination.postAtFrontOfQueue(action);
+        }
     }
 
     private void install() throws Exception {
@@ -426,21 +462,15 @@ public final class Controls {
                     // Only our physical deadline ends this private-token waveform.
                     haptics.vibrate(VibrationEffect.createWaveform(new long[] { duration },
                         new int[] { VibrationEffect.DEFAULT_AMPLITUDE }, 0));
-                    final long deadline = physicalNanos() + 12000000L;
-                    Handler current = handler;
-                    if (current != null) current.postAtFrontOfQueue(() -> finishHaptic(generation, deadline));
+                    atPhysicalTime(physicalNanos() + 12000000L, hapticHandler,
+                        () -> finishHaptic(generation));
                 }
             } catch (Throwable error) { Log.w(TAG, "haptic", error); }
         });
     }
-    private void finishHaptic(int generation, long deadline) {
+    private void finishHaptic(int generation) {
         synchronized (hapticLock) {
-            if (generation != hapticGeneration) return;
-            long remaining = deadline-physicalNanos();
-            if (!stopped && remaining>0) {
-                handler.postDelayed(() -> finishHaptic(generation, deadline), Math.max(1,(remaining+999999)/1000000));
-                return;
-            }
+            if (stopped || generation != hapticGeneration) return;
             try { haptics.cancel(); } catch (Throwable error) { Log.w(TAG, "haptic stop", error); }
         }
     }
@@ -478,7 +508,8 @@ public final class Controls {
             try { synchronized (lock) { elevate(); } } catch (Throwable error) { fail(error); return; }
         }
         root.invalidate();
-        handler.postDelayed(this::poll, 16);
+        // Arm only after consumption so slow frames never build up a queue of polls.
+        atPhysicalTime(physicalNanos() + 16000000L, handler, this::poll);
     }
     private final DisplayManager.DisplayListener listener = new DisplayManager.DisplayListener() {
         public void onDisplayAdded(int id) { }
@@ -574,6 +605,7 @@ public final class Controls {
             stopped = true; hapticGeneration++;
             try { if (haptics != null) haptics.cancel(); } catch (Throwable ignored) { }
         }
+        if (timerThread != null) timerThread.quit();
         if (hapticThread != null) hapticThread.quitSafely();
         try { ((DisplayManager)context.getSystemService(Context.DISPLAY_SERVICE)).unregisterDisplayListener(listener); }
         catch (Throwable ignored) { }

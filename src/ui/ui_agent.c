@@ -124,7 +124,7 @@ static int cm_ui_load_class(JNIEnv *env)
     jmethodID constructor = (*env)->GetMethodID(env, dex_type, "<init>",
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V");
     if (!constructor) return -1;
-    jstring path = (*env)->NewStringUTF(env, "/dev/madeinheaven-ui-105.dex");
+    jstring path = (*env)->NewStringUTF(env, "/dev/madeinheaven-ui-106.dex");
     jobject loader = (*env)->NewObject(env, dex_type, constructor, path, NULL, NULL, parent);
     if ((*env)->ExceptionCheck(env) || !loader) return -1;
     jmethodID load = (*env)->GetMethodID(env, loader_type, "loadClass",

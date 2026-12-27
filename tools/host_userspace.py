@@ -29,13 +29,13 @@ def build(root,work,cc,sdk,java_home):
         android,"-d",classes,overlay/"Controls.java",overlay/"LucideIcons.java")
     run(java,"-cp",d8,"com.android.tools.r8.D8","--min-api","26","--lib",android,
         "--output",dex,*sorted((classes/"org/madeinheaven/overlay").glob("*.class")))
-    (dex/"classes.dex").replace(assets/"ui/madeinheaven-ui-105.dex")
+    (dex/"classes.dex").replace(assets/"ui/madeinheaven-ui-106.dex")
 
     flags=("-std=c11","-O2","-Wall","-Wextra","-Werror")
     ui=root/"src/ui"
     audio=root/"src/audio"
     load=root/"src/loader"
-    run(*cc,*flags,"-fPIC","-shared",ui/"ui_agent.c","-o",assets/"ui/libmadeinheaven_ui-105.so","-ldl","-llog")
+    run(*cc,*flags,"-fPIC","-shared",ui/"ui_agent.c","-o",assets/"ui/libmadeinheaven_ui-106.so","-ldl","-llog")
     run(*cc,*flags,"-I",ui,"-I",audio,load/"ui_loader.c","-o",assets/"ui/madeinheaven-ui-loader","-ldl")
     run(*cc,*flags,"-I",audio,load/"audio_loader.c","-o",assets/"native/madeinheaven-audio-loader","-ldl")
     run(*cc,*flags,"-DSONIC_INTERNAL","-fPIC","-c","-I",root,audio/"audio_service.c","-o",assets/"audio_service.o")

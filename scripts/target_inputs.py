@@ -11,9 +11,12 @@ import struct
 import subprocess
 import sys
 import tarfile
+import time
+from contextlib import contextmanager
 
 MiB = 1 << 20
 PARTS = (Path("/dev/block/by-name"), Path("/dev/block/bootdevice/by-name"))
+# Only this previously verified layout supports all three legacy vDSO gates.
 FAMILY = re.compile(r"5\.10\.236-android12(?:[-+._][a-zA-Z0-9+._-]*)?\Z")
 # Instruction pairs of the known upstream vDSO gateways, not search offsets.
 PATTERNS = (
@@ -21,6 +24,72 @@ PATTERNS = (
     ("COMPAT_TIME", 2, struct.pack("<IH", 0x0f60f013, 0xd01d)),
     ("COMPAT_TIME64", 2, struct.pack("<IH", 0x0f60f010, 0xd024)),
 )
+
+
+@contextmanager
+def progress(label):
+    started = time.monotonic()
+    print(f"[2/4] START {label}", flush=True)
+    try:
+        yield
+    except Exception as error:
+        print(f"[2/4] FAIL {label} ({time.monotonic()-started:.1f}s) {error}", flush=True)
+        raise
+    print(f"[2/4] OK {label} ({time.monotonic()-started:.1f}s)", flush=True)
+
+
+def report_live_hooks(release, config, legacy, features):
+    # Names are a diagnostic preflight. Only loading the module proves registration.
+    core = ("update_vsyscall posix_get_realtime_timespec posix_get_monotonic_timespec "
+            "posix_get_boottime_timespec posix_get_monotonic_raw posix_get_realtime_coarse "
+            "posix_get_monotonic_coarse posix_get_tai_timespec __arm64_sys_gettimeofday "
+            "do_futex do_nanosleep do_epoll_wait do_sys_poll do_select poll_select_finish "
+            "evdev_pass_values timerfd_show timerfd_release do_timerfd_settime do_timerfd_gettime").split()
+    core.append("futex_wait_queue_me" if release.startswith("5.") else "futex_wait_queue")
+    if "#define CONFIG_COMPAT 1" in config:
+        core.append("__arm64_compat_sys_gettimeofday")
+    groups = {"clock": core}
+    if features["DISPLAY"]:
+        groups["display"] = ["__sys_recvfrom", "sync_file_ioctl"]
+    if legacy:
+        groups["legacy"] = ("unix_stream_sendmsg kallsyms_lookup_name aarch64_insn_patch_text "
+                            "vdso_start vdso_end vdso32_start vdso32_end").split()
+        groups["handoff"] = ("kallsyms_lookup_size_offset tk_core timekeeper_lock __per_cpu_offset "
+                             "hrtimer_bases tick_cpu_sched tick_cpu_device tick_broadcast_device "
+                             "alarm_bases tick_next_period last_jiffies_update timekeeping_update "
+                             "hrtimer_nanosleep_restart").split()
+        groups["ui"] = ["call_usermodehelper_setup", "call_usermodehelper_exec"]
+        if features.get("MTK_WATCHDOG"):
+            groups["mtk_wdt"] = ("old_wd_data watchdog_class watchdog_timer_expired "
+                                 "watchdog_ping_work mtk_wdt_ops mtk_wdt_info").split()
+        else:
+            print("[hook] SKIP mtk_wdt (watchdog config, headers or helpers unavailable)", flush=True)
+    print("[2/4] START live hook symbol lookup (names only, registration occurs at load)", flush=True)
+    wanted = {name for group in groups.values() for name in group}
+    aliases = {name + ".cfi_jt" for name in ("watchdog_timer_expired", "watchdog_ping_work",
+                                            "hrtimer_nanosleep_restart")}
+    found = set()
+    try:
+        with Path("/proc/kallsyms").open(encoding="ascii", errors="replace") as lines:
+            for line in lines:
+                fields = line.split()
+                if len(fields) >= 3 and (fields[2] in wanted or fields[2] in aliases):
+                    found.add(fields[2])
+    except OSError as error:
+        print(f"[hook] SKIP live names: {error}", flush=True)
+        return
+    if not found:
+        print("[hook] SKIP no visible symbols in /proc/kallsyms", flush=True)
+        return
+    for group, names in groups.items():
+        print(f"[2/4] Checking {group} ({len(names)} symbols)", flush=True)
+        for name in names:
+            hit = name if name in found else name + ".cfi_jt"
+            if hit in found:
+                print(f"[hook] FOUND {group} {hit}", flush=True)
+            else:
+                print(f"[hook] MISSING {group} {name}", flush=True)
+    print("[2/4] Live symbol lookup complete", flush=True)
 
 def extract_boot_kernel(src, dst):
     with open(src, "rb") as handle:
@@ -104,7 +173,7 @@ def symbols_from_elf(elf):
     symbols = {}
     for idx, info, other, section, address, size in struct.iter_unpack("<IBBHQQ", raw):
         if not idx or not address or not section or not strings.startswith(
-            (b"__ksymtab_", b"__start___", b"__stop___", b"vdso_", b"vdso32_"), idx
+            (b"__ksymtab_", b"__start___", b"__stop___", b"vdso_", b"vdso32_", b"__start_BTF", b"__stop_BTF"), idx
         ):
             continue
         end = strings.find(b"\0", idx)
@@ -118,7 +187,7 @@ def symbols_from_elf(elf):
     return {name: address for name, address in symbols.items() if address is not None}
 
 
-def get_crc_map(symbols, handle, segments):
+def get_crc_map(symbols, handle, segments, relative=False):
     result = {}
     for group in ("", "_gpl"):
         table = symbols["__start___ksymtab" + group]
@@ -131,6 +200,10 @@ def get_crc_map(symbols, handle, segments):
         syms = va_read(handle, segments, table, end-table)
         named = {v: k.removeprefix("__ksymtab_") for k,v in symbols.items() if k.startswith("__ksymtab_")}
         for i, (value,) in enumerate(struct.iter_unpack("<I", raw)):
+            if relative:
+                displacement = struct.unpack_from("<i", raw, 4 * i)[0]
+                address = crc + 4 * i + displacement
+                value = struct.unpack("<I", va_read(handle, segments, address, 4))[0]
             entry_addr = table + 12 * i
             name = named.get(entry_addr)
             if name is None:
@@ -169,20 +242,57 @@ def validate_release(image, release):
         if mm.find(b"Linux version "+release.encode("ascii")+b" ") < 0:
             raise ValueError("boot/ELF kernel release does not match the selected target")
 
-def resolve(image, release, page_size, work, relative_crcs=False, *, require_vdso=True):
+def kernel_btf(elf, symbols, handle, segments, live):
+    section = elf.get_section_by_name(".BTF")
+    if section is not None:
+        return section.data()
+    if "__start_BTF" in symbols and "__stop_BTF" in symbols:
+        start = symbols["__start_BTF"]
+        return va_read(handle, segments, start, symbols["__stop_BTF"] - start)
+    if live:
+        sysfs = Path("/sys/kernel/btf/vmlinux")
+        if sysfs.is_file():
+            return sysfs.read_bytes()
+    return None
+
+
+def optional_features(work, config, exports):
+    allowed = set(exports)
+    if "#define CONFIG_MODULE_SIG_PROTECT 1" in config:
+        policy = work / "headers/include/generated/gki_module_unprotected.h"
+        if not policy.is_file():
+            return {"DISPLAY": False, "UMH": False}
+        allowed.intersection_update(re.findall(r'"([A-Za-z0-9_.$]+)"', policy.read_text()))
+    watchdog = ("#define CONFIG_WATCHDOG_CORE 1" in config and
+                {"copy_from_kernel_nofault", "mutex_is_locked"} <= allowed and
+                all((work / "headers/include/linux" / name).is_file()
+                    for name in ("watchdog.h", "kthread.h")))
+    return {"DISPLAY": "sock_from_file" in allowed, "UMH": "call_usermodehelper" in allowed,
+            "MTK_WATCHDOG": watchdog}
+
+
+def resolve(image, release, page_size, work, relative_crcs=False, *, require_vdso=True, config="", live=False):
     from elftools.elf.elffile import ELFFile
-    validate_release(image, release)
+    with progress(f"verify kernel release {release}"):
+        validate_release(image, release)
     with image.open("rb") as f:
         elf = ELFFile(f)
         if elf.elfclass != 64 or not elf.little_endian or elf["e_machine"] != "EM_AARCH64":
             raise ValueError("expected little-endian AArch64 vmlinux")
-        symbols = symbols_from_elf(elf)
-        segments = list(get_segments(elf))
-        if relative_crcs:
-            raise ValueError("target has CONFIG_MODULE_REL_CRCS; this backend is not implemented")
-        crcs = get_crc_map(symbols, f, segments)
+        with progress("read ELF symbol table and load segments"):
+            symbols = symbols_from_elf(elf)
+            segments = list(get_segments(elf))
+        with progress("resolve kernel exports and version CRCs"):
+            crcs = get_crc_map(symbols, f, segments, relative_crcs)
+        print(f"[2/4] Resolved {len(crcs)} exports", flush=True)
+        features = optional_features(work, config, crcs)
+        legacy = FAMILY.fullmatch(release) and "#define CONFIG_COMPAT 1" in config
+        if not require_vdso or not legacy:
+            features.pop("MTK_WATCHDOG", None)
+        if live and require_vdso:
+            report_live_hooks(release, config, legacy, features)
         offsets = {}
-        if require_vdso:
+        if require_vdso and legacy:
             def vdso(base):
                 start, stop = symbols[base+"_start"], symbols[base+"_end"]
                 return va_read(f, segments, start, stop-start)
@@ -193,17 +303,40 @@ def resolve(image, release, page_size, work, relative_crcs=False, *, require_vds
                 raise ValueError("vDSO regions are not reasonably-sized, page-aligned blobs")
             ranges = [executable_ranges(native, 183), executable_ranges(compat, 40)]
             for i, (name, align, pair) in enumerate(PATTERNS):
-                offsets[name] = pattern_offset(native if i==0 else compat, pair, align, ranges[0 if i==0 else 1])
+                with progress(f"locate vDSO hook {name}"):
+                    offsets[name] = pattern_offset(native if i==0 else compat, pair, align, ranges[0 if i==0 else 1])
+                print(f"[hook] FOUND vDSO {name} offset=0x{offsets[name]:x}", flush=True)
+
+        elif require_vdso:
+            from clock_abi import layout_checks
+            btf = kernel_btf(elf, symbols, f, segments, live)
+            if btf is not None:
+                with progress("validate BTF clock layouts"):
+                    checks = layout_checks(btf)
+            elif "#define CONFIG_DEBUG_INFO_BTF 1" in config:
+                raise ValueError("kernel BTF missing from image and sysfs, supply matching --vmlinux")
+            else:
+                # Header-only vendor kernels still require the live timerfd validation.
+                checks = "/* No BTF. Validate timerfd layout at startup. */\n"
+            (work/"clock_abi.h").write_text(checks, encoding="ascii")
 
     (work/"target.symvers").write_text("".join(f"0x{c:08x}\t{n}\tvmlinux\tEXPORT_SYMBOL\t\n" for n,c in sorted(crcs.items())))
     gate = work/"vdso_gate_profile.h"
-    if require_vdso:
-        gate.write_text("".join(f"#define MIH_GATE_{k}_OFFSET 0x{v:x}\n" for k,v in offsets.items()) +
+    flags = "".join(f"#define MIH_HAVE_{k} {int(v)}\n" for k, v in features.items())
+    if offsets:
+        backend = "legacy-vdso"
+        gate.write_text(flags + "".join(f"#define MIH_GATE_{k}_OFFSET 0x{v:x}\n" for k,v in offsets.items()) +
             f"#define MIH_GATE_NATIVE_IMAGE_SIZE {len(native)}\n"
             f"#define MIH_GATE_COMPAT_IMAGE_SIZE {len(compat)}\n")
+    elif require_vdso:
+        backend = "clock-btf" if btf is not None else "clock-headers"
+        gate.write_text(flags + '#define MIH_CLOCK_ABI "clock_abi.h"\n'
+                        f'#define MIH_CLOCK_BACKEND "{backend}"\n', encoding="ascii")
     else:
+        backend = "exports-only"
         gate.unlink(missing_ok=True)
-    return {"release": release, "exports": len(crcs), "vdso_offsets": offsets}
+    return {"release": release, "page_size": page_size, "backend": backend,
+            "exports": len(crcs), "vdso_offsets": offsets, "optional": features}
 
 def unpack_headers(archive, output):
     if not hasattr(tarfile,"data_filter"):
@@ -216,6 +349,74 @@ def unpack_headers(archive, output):
             entry.rename(output/entry.name)
         nested.rmdir()
 
+def module_headers(module, release):
+    """Read the linked header archive only. No module loading or memory access."""
+    from elftools.elf.elffile import ELFFile
+    if not 0 < module.stat().st_size <= 64 * MiB:
+        raise ValueError("unexpected kheaders module size")
+    with module.open("rb") as stream:
+        from elftools.common.exceptions import ELFError
+        try:
+            elf = ELFFile(stream)
+        except ELFError as exc:
+            raise ValueError(f"kheaders ELF parse failed: {exc}") from exc
+        if elf["e_machine"] != "EM_AARCH64" or elf["e_type"] != "ET_REL" or not elf.little_endian:
+            raise ValueError("not an ARM64 kernel module")
+        info = elf.get_section_by_name(".modinfo")
+        table = elf.get_section_by_name(".symtab")
+        if info is None or table is None:
+            raise ValueError("kheaders metadata missing")
+        fields = info.data().split(b"\0")
+        wanted = b"vermagic=" + release.encode("ascii") + b" "
+        if b"name=kheaders" not in fields or sum(f.startswith(wanted) for f in fields) != 1:
+            raise ValueError("kheaders identity/vermagic does not match " + release)
+        def boundary(name):
+            syms = table.get_symbol_by_name(name) or []
+            if len(syms) != 1 or not isinstance(syms[0]["st_shndx"], int):
+                raise ValueError(f"{name}: expected 1 section symbol, found {len(syms)}")
+            return syms[0]["st_shndx"], syms[0]["st_value"]
+        section, start = boundary("kernel_headers_data")
+        other, end = boundary("kernel_headers_data_end")
+        if section != other or not 0 <= start < end <= elf.get_section(section)["sh_size"]:
+            raise ValueError("inconsistent kheaders archive boundaries")
+        data = elf.get_section(section).data()[start:end]
+        if not data.startswith(b"\xfd7zXZ\x00"):
+            raise ValueError("expected an XZ header archive")
+        return data
+
+
+def choose_headers(work, release, explicit=None, root=Path("/")):
+    def from_module(module):
+        embedded = work / "kheaders.tar.xz"
+        embedded.write_bytes(module_headers(module, release))
+        print(f"[headers] using matching archive in {module} (not loaded)", flush=True)
+        return embedded
+    if explicit is not None:
+        return from_module(explicit) if explicit.suffix == ".ko" else explicit
+    for name in ("kheaders.tar.xz", "kheaders.tar.gz", "kheaders.tar"):
+        candidate = root / "sys/kernel" / name
+        print(f"[headers] checking {candidate}", flush=True)
+        if candidate.is_file() and os.access(candidate, os.R_OK):
+            return candidate
+    visited = set()
+    for folder in ("system_dlkm/lib/modules", "system/lib/modules", "vendor_dlkm/lib/modules",
+                   "vendor/lib/modules", "odm_dlkm/lib/modules", "lib/modules"):
+        base = root / folder
+        print(f"[headers] looking for kheaders.ko in {base}", flush=True)
+        if not base.is_dir():
+            continue
+        for module in sorted(base.rglob("kheaders.ko")):
+            if module.resolve() in visited:
+                continue
+            visited.add(module.resolve())
+            try:
+                return from_module(module)
+            except (ValueError, OSError, struct.error) as error:
+                print(f"[headers] rejected {module}: {error}", flush=True)
+    raise ValueError("[headers] no matching sysfs headers or kheaders.ko; "
+                     "use --headers <matching module or kernel-headers.tar.gz>")
+
+
 def active_boot():
     suffix = subprocess.check_output(["/system/bin/getprop","ro.boot.slot_suffix"], text=True).strip()
     if not suffix:
@@ -223,11 +424,13 @@ def active_boot():
         suffix = "_"+slot if slot in ("a","b") else ""
     if suffix not in ("","_a","_b"):
         raise ValueError("unrecognized Android boot slot")
-    for folder in PARTS:
+    for folder in (*PARTS, *sorted(Path("/dev/block/platform").glob("*/by-name")),
+                   *sorted(Path("/dev/block/platform").glob("*/*/by-name"))):
         path = folder / ("boot"+suffix)
+        print("[boot] checking " + str(path), flush=True)
         if path.exists():
             return path
-    raise ValueError("active boot partition not visible; pass MIH_BOOT_IMAGE=/path/to/boot.img")
+    raise ValueError("active boot partition not visible; use --boot /path/to/boot.img")
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -244,29 +447,40 @@ def main():
     work = a.work
     work.mkdir(parents=True, exist_ok=True)
     release = a.offline_release or os.uname().release
-    if not FAMILY.fullmatch(release):
-        raise ValueError(f"expected 5.10.236-android12, found {release}")
+    from profiles import target_from_release, profile
+    target = target_from_release(release)
     if not a.offline_release and os.uname().machine != "aarch64":
         raise ValueError("run the Android build on ARM64 Android")
     page_size = a.page_size or os.sysconf("SC_PAGE_SIZE")
     headers = work/"headers"
     if not a.metadata_only:
-        kheaders = a.headers or Path("/sys/kernel/kheaders.tar.xz")
+        kheaders = choose_headers(work, release, a.headers)
         headers.mkdir(exist_ok=True)
-        unpack_headers(kheaders, headers)
+        with progress(f"unpack {kheaders}"):
+            unpack_headers(kheaders, headers)
         release_header = (headers/"include/generated/utsrelease.h").read_text()
         if f'UTS_RELEASE "{release}"' not in release_header:
             raise ValueError("kernel headers belong to a different kernel release")
     kh = headers/"include/generated/autoconf.h"
     config = kh.read_text() if kh.is_file() else ""
+    if page_size not in (4096, 16384, 65536):
+        raise ValueError(f"unsupported ARM64 kernel page size: {page_size}")
+    if not a.metadata_only:
+        if f"#define CONFIG_ARM64_{page_size // 1024}K_PAGES 1" not in config:
+            raise ValueError("device page size and generated headers disagree")
+        compiler = re.search(r"^#define CONFIG_CLANG_VERSION (\d+)$", config, re.MULTILINE)
+        if compiler and int(compiler[1]) and int(compiler[1]) // 10000 != profile(target)["major"]:
+            raise ValueError(f"{target} needs a different compiler for CONFIG_CLANG_VERSION={compiler[1]}")
     image = a.vmlinux
     if not image:
         boot = a.boot or active_boot()
         unpacked = work/"Image"
-        extract_boot_kernel(boot, unpacked)
+        with progress(f"read kernel from {boot}"):
+            extract_boot_kernel(boot, unpacked)
         from vmlinux_to_elf.core.elf_symbolizer import ElfSymbolizer
         from vmlinux_to_elf.core.vmlinuz_decompressor import obtain_raw_kernel_from_file
         image = work/"vmlinux.elf"
+        print("[2/4] Reading and decompressing kernel image", flush=True)
         data = unpacked.read_bytes()
         if data[:2] == b"\x1f\x8b":
             decoder = zlib.decompressobj(31)
@@ -283,16 +497,22 @@ def main():
             data = decoded.read_bytes()
         elif data[56:60] != b"ARM\x64":
             data = obtain_raw_kernel_from_file(data)
-        ElfSymbolizer(data, str(image), elf_machine=183, bit_size=64)
+        with progress(f"recover kernel symbols and rebuild ELF ({len(data)/MiB:.1f} MiB image)"):
+            ElfSymbolizer(data, str(image), elf_machine=183, bit_size=64)
     report = resolve(image, release, page_size, work,
-                     "#define CONFIG_MODULE_REL_CRCS 1" in config, require_vdso=not a.exports_only)
-    if not a.offline_release and not a.exports_only:
-        report["live_native_vdso_offset"] = live_vdso_check(report["vdso_offsets"]["NATIVE"])
+                     "#define CONFIG_MODULE_REL_CRCS 1" in config, require_vdso=not a.exports_only,
+                     config=config, live=not a.offline_release)
+    report["kmi"] = target
+    if not a.offline_release and report["vdso_offsets"]:
+        with progress("compare live native vDSO offset with boot image"):
+            report["live_native_vdso_offset"] = live_vdso_check(report["vdso_offsets"]["NATIVE"])
+        if report["live_native_vdso_offset"] is None:
+            print("[hook] SKIP no readable live vDSO", flush=True)
     (work/"target.json").write_text(json.dumps(report, indent=2)+"\n")
     print(json.dumps(report, indent=2))
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError, ImportError, struct.error) as e:
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError, ImportError, struct.error, tarfile.TarError) as e:
         sys.exit(f"cannot derive target build data: {e}")

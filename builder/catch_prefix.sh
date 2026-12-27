@@ -1,5 +1,6 @@
 set -eu
 umask 077
+echo "MadeInHeaven diagnostics for @KMI@"
 export PATH=/system/bin:/system/xbin
 unset LD_LIBRARY_PATH LD_PRELOAD
 tb=/system/bin/toybox
@@ -14,3 +15,4 @@ got=$("$tb" sha256sum "$d/catch.tar.gz")
 [ "${got%% *}" = "@SHA256@" ] || { echo 'Collector archive is corrupt' >&2; exit 3; }
 "$tb" tar -xzf "$d/catch.tar.gz" -C "$d"
 "$d/catch" "$output"
+exit $?

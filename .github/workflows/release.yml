@@ -25,8 +25,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-lkm:
-    name: Build LKM (${{ matrix.kmi }})
+  build:
+    name: Build scripts (${{ matrix.kmi }})
     permissions:
       contents: read
     strategy:
@@ -41,47 +41,6 @@ jobs:
           - android15-6.6
           - android16-6.12
     runs-on: ubuntu-24.04
-    container:
-      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20260313
-      options: --privileged
-    timeout-minutes: 30
-    steps:
-      # The upstream repository uses Git's SHA-256 object format.
-      - name: Check out the requested commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git init --object-format=sha256 .
-          git config --local url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
-          git checkout --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-
-      - name: Fetch KMSDK dependencies and build LKM
-        run: |
-          set -eu
-          sh ./kern/scripts/fetch-deps.sh
-          make -C kern clean VER="${{ matrix.kmi }}" 2>/dev/null || true
-          make -C kern KDIR="/opt/ddk/kdir/${{ matrix.kmi }}" VER="${{ matrix.kmi }}"
-          test -s "kern/out/${{ matrix.kmi }}/madeinheaven.ko"
-
-      - name: Upload LKM artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: lkm-${{ matrix.kmi }}
-          path: kern/out/${{ matrix.kmi }}/madeinheaven.ko
-          if-no-files-found: error
-          retention-days: 7
-
-  build:
-    name: Build builder.sh and catch.sh
-    needs: build-lkm
-    permissions:
-      contents: read
-    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       # The upstream repository uses Git's SHA-256 object format.
@@ -90,28 +49,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git init --object-format=sha256 .
           gh auth setup-git
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-
-      - name: Download prebuilt LKM artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: lkm-*
-          path: kern/out
-
-      - name: Arrange LKM artifacts by KMI
-        run: |
-          set -euo pipefail
-          for dir in kern/out/lkm-*; do
-            kmi=${dir##*/lkm-}
-            mkdir -p "kern/out/${kmi}"
-            mv "${dir}/madeinheaven.ko" "kern/out/${kmi}/madeinheaven.ko"
-            rmdir "${dir}"
-          done
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -135,23 +79,24 @@ jobs:
           set +o pipefail
           yes | sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018'
 
-      - name: Build builder.sh and catch.sh
+      - name: Build and verify the two scripts
+        env:
+          KMI: ${{ matrix.kmi }}
         run: |
           set -euo pipefail
           sh -n ./build.sh
-          sh -n ./kern/scripts/fetch-deps.sh
-          sh -n ./kern/scripts/build-ddkk.sh
-          sh ./build.sh --skip-lkm-build
-          test -s build/outputs/builder.sh
-          test -s build/outputs/catch.sh
+          for prefix in builder/*_prefix.sh; do sh -n "$prefix"; done
+          sh ./build.sh --target "$KMI"
+          test -s "build/outputs/$KMI-builder.sh"
+          test -s "build/outputs/$KMI-catch.sh"
 
-      - name: Upload builder.sh and catch.sh
+      - name: Upload verified scripts
         uses: actions/upload-artifact@v4
         with:
-          name: release-assets
+          name: release-assets-${{ matrix.kmi }}
           path: |
-            build/outputs/builder.sh
-            build/outputs/catch.sh
+            build/outputs/${{ matrix.kmi }}-builder.sh
+            build/outputs/${{ matrix.kmi }}-catch.sh
           if-no-files-found: error
           retention-days: 30
 
@@ -166,7 +111,8 @@ jobs:
       - name: Download builder.sh and catch.sh
         uses: actions/download-artifact@v4
         with:
-          name: release-assets
+          pattern: release-assets-*
+          merge-multiple: true
           path: build/outputs/
 
       - name: Create GitHub Release with builder.sh and catch.sh
@@ -181,12 +127,18 @@ jobs:
             echo "Invalid release tag." >&2
             exit 1
           fi
-          file=build/outputs/builder.sh
-          [[ -f "$file" && ! -L "$file" && -s "$file" ]]
-          collector=build/outputs/catch.sh
-          [[ -f "$collector" && ! -L "$collector" && -s "$collector" ]]
+          targets=(android12-5.10 android13-5.10 android13-5.15 android14-5.15 android14-6.1 android15-6.6 android16-6.12)
+          files=()
+          for kmi in "${targets[@]}"; do
+            for suffix in builder catch; do
+              file="build/outputs/$kmi-$suffix.sh"
+              [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+              files+=("$file")
+            done
+          done
+          [[ ${#files[@]} -eq 14 ]]
           args=(--repo "$GITHUB_REPOSITORY" --title "$TITLE" --target "$GITHUB_SHA" --notes "Built from commit $GITHUB_SHA.")
           if [[ "$PRERELEASE" == true ]]; then
             args+=(--prerelease)
           fi
-          gh release create "$TAG" "${args[@]}" -- "$file" "$collector"
+          gh release create "$TAG" "${args[@]}" -- "${files[@]}"

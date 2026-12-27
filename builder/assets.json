@@ -55,5 +55,105 @@
     "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/3f17560d9bd078537f29294c2bcf80b591821a09/clang-r416183b/lib64/clang/12.0.5/include.tar.gz",
     "ea837b974512db786ded7c9fdafb59910c28611ea33f9986034354f4bb54f513",
     "tar-tree"
+  ],
+  "r450784e-clang-14": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/425c8149f17c8d9914bf690b4d5abe45a13fb993/clang-r450784e/bin/clang-14?format=TEXT",
+    "78778caa0f0e5ae1d5d83106b25a9b0b351703206ca4e3d1385d0c54948f6001",
+    "gitiles-base64"
+  ],
+  "r450784e-lld": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/425c8149f17c8d9914bf690b4d5abe45a13fb993/clang-r450784e/bin/lld?format=TEXT",
+    "858eaed0308ad1da1d21ff1df1616130cfe4b96f2502fd7099086f9cd48dbb41",
+    "gitiles-base64"
+  ],
+  "r450784e-libc++.so.1": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/425c8149f17c8d9914bf690b4d5abe45a13fb993/clang-r450784e/lib64/libc++.so.1?format=TEXT",
+    "777d62d654a1aee718a75cad63a568672437507d02dabbfe98372c77e82d992c",
+    "gitiles-base64"
+  ],
+  "r450784e-libxml2.so.2.9.13": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/425c8149f17c8d9914bf690b4d5abe45a13fb993/clang-r450784e/lib64/libxml2.so.2.9.13?format=TEXT",
+    "ae8328a26e6bbf2590ce451d28db47740ad1e1117e89d3273fd3ed2987348567",
+    "gitiles-base64"
+  ],
+  "r450784e-include.tar.gz": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/425c8149f17c8d9914bf690b4d5abe45a13fb993/clang-r450784e/lib64/clang/14.0.7/include.tar.gz",
+    "9152b20bcb6ca072169a506dc3753a12a11bf1954d1b01b46d177374d4d67859",
+    "tar-tree"
+  ],
+  "r487747c-clang-17": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/425c8149f17c8d9914bf690b4d5abe45a13fb993/clang-r487747c/bin/clang-17?format=TEXT",
+    "25617ca38946d0e7476025e6fa4c15fb386894b75d9372e63a9f3cec47988ce0",
+    "gitiles-base64"
+  ],
+  "r487747c-lld": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/425c8149f17c8d9914bf690b4d5abe45a13fb993/clang-r487747c/bin/lld?format=TEXT",
+    "b72afef32ed53f4864ab453b4ee51fa5d1dea9e3af1e08a36077c03868f20bc8",
+    "gitiles-base64"
+  ],
+  "r487747c-libc++.so.1": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/425c8149f17c8d9914bf690b4d5abe45a13fb993/clang-r487747c/lib/x86_64-unknown-linux-gnu/libc++.so.1?format=TEXT",
+    "2c6b15053e2218b82561b23f8f2eb6ec4937481a171a0d0c7b316949520d7685",
+    "gitiles-base64"
+  ],
+  "r487747c-libxml2.so.2": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/425c8149f17c8d9914bf690b4d5abe45a13fb993/clang-r487747c/lib/libxml2.so.2?format=TEXT",
+    "21dc5f4840591e26c6a1e9cd337b4a99743baf231fcb43f6b5986513f9574af5",
+    "gitiles-base64"
+  ],
+  "r487747c-include.tar.gz": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/425c8149f17c8d9914bf690b4d5abe45a13fb993/clang-r487747c/lib/clang/17/include.tar.gz",
+    "2b94949da9745272eca178ba408a87e42d1c341edea48e19c34137dc63c176c2",
+    "tar-tree"
+  ],
+  "r510928-clang-18": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/921f6da692b1ffc96a0daa7e741373f0089d40b0/clang-r510928/bin/clang-18?format=TEXT",
+    "76a620d8177fb973af7470a54d3b57f328e8dc1693d6017dab0d1496435fe271",
+    "gitiles-base64"
+  ],
+  "r510928-lld": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/921f6da692b1ffc96a0daa7e741373f0089d40b0/clang-r510928/bin/lld?format=TEXT",
+    "27fdf99341929eab1f615a3172169b8dadd117b76a05b0abfa0a21873d1626a0",
+    "gitiles-base64"
+  ],
+  "r510928-libc++.so": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/921f6da692b1ffc96a0daa7e741373f0089d40b0/clang-r510928/lib/x86_64-unknown-linux-gnu/libc++.so?format=TEXT",
+    "87d55e6cad950b7c3beb2d63ab59ebd41c939ef709bfd8ed3c31f756f007d290",
+    "gitiles-base64"
+  ],
+  "r510928-libxml2.so.2": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/921f6da692b1ffc96a0daa7e741373f0089d40b0/clang-r510928/lib/libxml2.so.2?format=TEXT",
+    "f85318a6e3559dd188605501b22f5c15605c2968bb935220feb6abb132f2e1bb",
+    "gitiles-base64"
+  ],
+  "r510928-include.tar.gz": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/921f6da692b1ffc96a0daa7e741373f0089d40b0/clang-r510928/lib/clang/18/include.tar.gz",
+    "e0adc70813d26eb02caf8f8b9ce9e3efab2371bed6c2e537965af2d2af28798b",
+    "tar-tree"
+  ],
+  "r536225-clang-19": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/2d4dcbff7cb42f360f368bacf51cfe711fd1cb0f/clang-r536225/bin/clang-19?format=TEXT",
+    "69e6d00e8596eba85cbcf2cd87639fe3f8dbed397cba6d98a8c2def68a7a4044",
+    "gitiles-base64"
+  ],
+  "r536225-lld": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/2d4dcbff7cb42f360f368bacf51cfe711fd1cb0f/clang-r536225/bin/lld?format=TEXT",
+    "1f31f62de62191dc5d01e7af4cef82a101f8210b7a8a80aa75ec78f92d4edcb2",
+    "gitiles-base64"
+  ],
+  "r536225-libc++.so": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/2d4dcbff7cb42f360f368bacf51cfe711fd1cb0f/clang-r536225/lib/x86_64-unknown-linux-gnu/libc++.so?format=TEXT",
+    "52f49d6afaec9bf568ad4be49424977a791ffd3071227e4e06735698b75a895b",
+    "gitiles-base64"
+  ],
+  "r536225-libxml2.so.2": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/2d4dcbff7cb42f360f368bacf51cfe711fd1cb0f/clang-r536225/lib/libxml2.so.2?format=TEXT",
+    "678fe2f5fa1022f424b6075799b686d2fad8bb04f04566f7dd58d85ab9188930",
+    "gitiles-base64"
+  ],
+  "r536225-include.tar.gz": [
+    "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/2d4dcbff7cb42f360f368bacf51cfe711fd1cb0f/clang-r536225/lib/clang/19/include.tar.gz",
+    "46985dbabc4fb1db02c8a9a68be0d31b66401a067c6ea5177301c3f0113f8f71",
+    "tar-tree"
   ]
 }

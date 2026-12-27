@@ -7,8 +7,8 @@ import zlib
 root=Path(__file__).resolve().parents[1]
 userspace=Path(sys.argv[2])
 assets=[
-    ("madeinheaven-ui-105.dex", "ui/madeinheaven-ui-105.dex", 0o444, False, None),
-    ("libmadeinheaven_ui-105.so","ui/libmadeinheaven_ui-105.so",0o444,False,None),
+    ("madeinheaven-ui-106.dex", "ui/madeinheaven-ui-106.dex", 0o444, False, None),
+    ("libmadeinheaven_ui-106.so","ui/libmadeinheaven_ui-106.so",0o444,False,None),
     ("madeinheaven-audio-loader","native/madeinheaven-audio-loader",0o700,False,None),
     ("libmadeinheaven_audio-67.so","native/libmadeinheaven_audio-67.so",0o444,False,None),
     ("runtime-policy-103.txt","src/loader/runtime-policy-103.txt",0o600,False,None),
