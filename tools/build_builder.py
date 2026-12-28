@@ -1,4 +1,4 @@
-"""Build the exact standalone root-shell builder from this source tree."""
+"""Build the standalone Android builders and shared diagnostic collector."""
 import argparse
 import base64
 import gzip
@@ -23,12 +23,15 @@ sys.path.insert(0,str(ROOT/"builder"))
 from selfextract import write
 from host_support import clang_tools, deb_data, deb_member, discover_tools
 from host_userspace import build as build_userspace
-from verify_builder import open_capsule, arch, interp
+from elf_progress import instrument_elf
+from verify_builder import arch, elf_type, interp, open_capsule
 
 sys.path.insert(0, str(ROOT / "scripts"))
 from profiles import TOOLCHAINS, profile
 ASSETS=json.loads((ROOT/"builder"/"assets.json").read_text())
 MiB=1<<20
+ANDROID_CC_FLAGS=("-Wl,-z,max-page-size=16384", "-Wno-unused-command-line-argument")
+CATCH_TARGETS={"aarch64": 183, "x86_64": 62}
 
 def sha(path):
     with path.open("rb") as f:
@@ -184,13 +187,15 @@ def prepare_compilers(packages,llvm,cache,strip,work,files):
                 raise ValueError("compiler cache invalid: "+str(candidate))
         print(f"{name}: {candidate.stat().st_size} compressed bytes",flush=True)
         copy_file(candidate,llvm/(name+".xz"),0o644)
+        return name, raw.stat().st_size
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        list(pool.map(pack,files))
+        expanded_sizes = dict(pool.map(pack,files))
     resource=work/"clang-resource"
     unpack(packages["resource"],resource)
     with tarfile.open(llvm/"resource.tar.xz","w:xz",format=tarfile.GNU_FORMAT) as tf:
         for item in sorted(resource.iterdir()):
             tf.add(item,arcname=item.name,filter=normalize)
+    return expanded_sizes
 
 def normalize(info):
     info.uid=info.gid=0
@@ -239,8 +244,10 @@ def main():
         raise SystemExit("Python 3.12 or newer required")
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--offline",action="store_true",help="no host downloads; require pinned assets in cache")
-    p.add_argument("--target", choices=TOOLCHAINS, action="append",
-                   help="build a pair for this KMI (repeatable, defaults to all seven)")
+    mode=p.add_mutually_exclusive_group()
+    mode.add_argument("--target", choices=TOOLCHAINS, action="append",
+                      help="build only the builders for the selected KMIs (repeatable)")
+    mode.add_argument("--catch-only", action="store_true", help="build only the shared catch.sh")
     a=p.parse_args()
     try:
         ndk,sdk,java_home=discover_tools()
@@ -248,18 +255,23 @@ def main():
         p.error(str(error))
     print(f"NDK: {ndk}\nSDK: {sdk}\nJDK: {java_home}",flush=True)
     cc,strip=clang_tools(ndk)
-    cc += ["-Wl,-z,max-page-size=16384", "-Wno-unused-command-line-argument"]
+    cc += ANDROID_CC_FLAGS
     build=ROOT/"build"
-    cache=build/"cache"
-    cache.mkdir(parents=True,exist_ok=True)
     temporary=build/"tmp"
     temporary.mkdir(parents=True,exist_ok=True)
     for name in ("TMP","TEMP","TMPDIR"):
         os.environ[name]=str(temporary)
+    if a.catch_only:
+        package_catch(temporary, cc[0])
+        return
+    cache=build/"cache"
+    cache.mkdir(parents=True,exist_ok=True)
     shared = {name: asset(cache, name, a.offline) for name in ASSETS
               if name.endswith((".deb", ".whl")) or name.startswith(("python-", "lz4-"))}
     for target in dict.fromkeys(a.target or TOOLCHAINS):
         package_target(target, shared, cache, temporary, cc, strip, sdk, java_home, a.offline)
+    if not a.target:
+        package_catch(temporary, cc[0])
 
 
 def compiler_assets(spec):
@@ -291,12 +303,14 @@ def package_target(target, shared, cache, temporary, cc, strip, sdk, java_home, 
         for name in ("pyelftools-0.33-py3-none-any.whl","vmlinux_to_elf-1.0-py3-none-any.whl"):
             with zipfile.ZipFile(packages[name]) as z:
                 z.extractall(vend, [member for member in z.infolist() if "/elf_tests/" not in member.filename])
+        instrument_elf(vend)
         run(*cc,"-O2","-fPIE","-pie","-I",pr/"include/python3.14",ROOT/"builder/py_main.c",
             "-L",pr/"lib","-lpython3.14",r"-Wl,-rpath,$ORIGIN/../python/lib","-o",bin/"mih-python")
         extract_guest_runtime(packages,stage)
         llvm=stage/"llvm"
         llvm.mkdir()
-        prepare_compilers(packages,llvm,cache,strip,work,spec["files"])
+        expanded_sizes = prepare_compilers(packages,llvm,cache,strip,work,spec["files"])
+        (stage/"compiler_sizes.json").write_text(json.dumps(expanded_sizes)+"\n", encoding="ascii")
         (stage/"profile.json").write_text(json.dumps(spec, indent=2)+"\n", encoding="ascii")
         unpack(packages["lz4-1.10.0.tar.gz"],work/"lz4")
         src=work/"lz4/lz4-1.10.0"
@@ -316,7 +330,7 @@ def package_target(target, shared, cache, temporary, cc, strip, sdk, java_home, 
         # Kernel compilation includes two wire-format headers supplied by the same source tree.
         shutil.copytree(ROOT/"src/ui",stage/"src/ui",ignore=shutil.ignore_patterns("java","*.c"))
         shutil.copytree(ROOT/"src/audio",stage/"src/audio",ignore=shutil.ignore_patterns("*.c"))
-        for name in ("device_kernel.py", "profiles.py", "target_inputs.py", "clock_abi.py"):
+        for name in ("device_kernel.py", "profiles.py", "target_inputs.py", "clock_abi.py", "build_progress.py"):
             copy_file(ROOT/"scripts"/name,stage/"scripts"/name,0o644)
         for name in ("device_build.py","runtime_prefix.sh","selfextract.py"):
             copy_file(ROOT/"builder"/name,stage/"builder"/name,0o644)
@@ -334,30 +348,45 @@ def package_target(target, shared, cache, temporary, cc, strip, sdk, java_home, 
     print(str(output))
     print(sha(output))
     run(sys.executable,"-B",ROOT/"tools/verify_builder.py",output)
+
+
+def package_catch(temporary, clang):
+    output=ROOT/"build"/"outputs"/"catch.sh"
+    output.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="catch-",dir=temporary) as d:
         work=Path(d)
-        run(*cc,"-std=c11","-O2","-Wall","-Wextra","-Werror","-fPIE","-pie",
-            ROOT/"src/diagnostics/catch.c","-lz","-o",work/"catch")
+        collectors={f"catch-{machine}": (machine, elf_machine)
+                    for machine, elf_machine in CATCH_TARGETS.items()}
+        for name, (machine, _) in collectors.items():
+            print(f"Building Android collector for {machine}",flush=True)
+            run(clang,f"--target={machine}-linux-android26",*ANDROID_CC_FLAGS,
+                "-std=c11","-O2","-Wall","-Wextra","-Werror","-fPIE","-pie",
+                ROOT/"src/diagnostics/catch.c","-lz","-o",work/name)
         archive=work/"catch.tar.gz"
         with archive.open("wb") as raw,gzip.GzipFile(filename="",fileobj=raw,mode="wb",mtime=0) as gz:
             with tarfile.open(fileobj=gz,mode="w|",format=tarfile.GNU_FORMAT) as tf:
-                info=tf.gettarinfo(str(work/"catch"),arcname="catch")
-                info=normalize(info)
-                info.mode=0o700
-                with (work/"catch").open("rb") as binary:
-                    tf.addfile(info,binary)
-        collector=output.with_name(f"{target}-catch.sh")
-        tmp=collector.with_suffix(".sh.tmp")
-        prefix = (ROOT/"builder/catch_prefix.sh").read_text()
-        write(tmp, archive, prefix.replace("@KMI@", target))
-        tmp.replace(collector)
-        with open_capsule(collector) as tf:
-            binary=tf.extractfile("catch").read()
-            if arch(binary)!=183 or interp(binary)!=b"/system/bin/linker64":
-                raise ValueError("invalid Android ARM64 collector")
-        print("Collector archive, hash and ARM64 executable verified",flush=True)
-        print(str(collector),flush=True)
-        print(sha(collector),flush=True)
+                for name in collectors:
+                    info=normalize(tf.gettarinfo(str(work/name),arcname=name))
+                    info.mode=0o700
+                    with (work/name).open("rb") as binary:
+                        tf.addfile(info,binary)
+        tmp=work/"catch.sh"
+        write(tmp,archive,(ROOT/"builder/catch_prefix.sh").read_text())
+        with open_capsule(tmp) as tf:
+            if tf.getnames()!=list(collectors):
+                raise ValueError("unexpected shared collector archive entries")
+            for name, (machine, elf_machine) in collectors.items():
+                member=tf.getmember(name)
+                if not member.isfile() or member.mode!=0o700:
+                    raise ValueError(f"invalid permissions for {name}")
+                binary=tf.extractfile(member).read()
+                if (elf_type(binary)!=3 or arch(binary)!=elf_machine or
+                        interp(binary)!=b"/system/bin/linker64"):
+                    raise ValueError(f"invalid Android collector for {machine}")
+        tmp.replace(output)
+    print("Collector archive, hash and both Android executables verified",flush=True)
+    print(output,flush=True)
+    print(sha(output),flush=True)
 
 if __name__=="__main__":
     main()

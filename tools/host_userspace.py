@@ -41,5 +41,5 @@ def build(root,work,cc,sdk,java_home):
     run(*cc,*flags,"-DSONIC_INTERNAL","-fPIC","-c","-I",root,audio/"audio_service.c","-o",assets/"audio_service.o")
     run(*cc,"-std=c11","-O2","-Wall","-Wextra","-Wno-unused-parameter","-DSONIC_INTERNAL","-fPIC","-c",
         root/"third_party/sonic/sonic.c","-o",assets/"sonic.o")
-    run(*cc,"-shared",assets/"audio_service.o",assets/"sonic.o","-o",assets/"native/libmadeinheaven_audio-67.so","-ldl","-llog","-lm")
+    run(*cc,"-shared",assets/"audio_service.o",assets/"sonic.o","-o",assets/"native/libmadeinheaven_audio-68.so","-ldl","-llog","-lm")
     return assets

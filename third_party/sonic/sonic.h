@@ -167,6 +167,10 @@ int sonicSamplesAvailable(sonicStream stream);
 float sonicGetSpeed(sonicStream stream);
 /* Set the speed of the stream. */
 void sonicSetSpeed(sonicStream stream, float speed);
+#ifdef SONIC_INTERNAL
+/* MadeInHeaven live playback also retimes the unconsumed analysis window. */
+void sonicSetLiveSpeed(sonicStream stream, float speed);
+#endif
 /* Get the pitch of the stream. */
 float sonicGetPitch(sonicStream stream);
 /* Set the pitch of the stream. */

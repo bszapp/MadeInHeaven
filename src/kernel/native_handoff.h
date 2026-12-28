@@ -58,6 +58,8 @@ struct cm_native_patch {
 struct cm_native_transaction {
     struct cm_native_patch *patch;
     s64 delta;
+    s64 mono_before_ns, mono_after_ns, sf_mono_ns, hwc_mono_ns;
+    struct cm_vsync_sample vsync;
     unsigned int used, timers, alarms, timerfds;
     int wdt_result;
     unsigned int wdt_fields;
@@ -415,6 +417,15 @@ static int cm_native_commit(void *argument)
     struct cm_timerfd_record *record;
     int result;
 
+    /* Sample before the clock changes and before other CPUs can resume. */
+    tx->mono_before_ns = now;
+    tx->sf_mono_ns = READ_ONCE(cm_sf_mono_ns);
+    tx->hwc_mono_ns = READ_ONCE(cm_hwc_mono_ns);
+    tx->vsync.receiver = 0;
+    if (!atomic_cmpxchg(&cm_vsync_busy, 0, 1)) {
+        tx->vsync = cm_last_vsync;
+        atomic_set_release(&cm_vsync_busy, 0);
+    }
     if (!cm_shadow_offset(&old, now, &tx->delta) || tx->delta == S64_MIN ||
         check_add_overflow(now, tx->delta, &now) || now < 0)
         return -ERANGE;
@@ -429,6 +440,13 @@ static int cm_native_commit(void *argument)
     cm_native_stage = 3;
     if (tk->tkr_mono.clock != cm_shared_clocksource)
         return -ELIBBAD;
+    if (tx->apply) {
+        /* An in-flight settime may still have the old rate in its call frame. */
+        cm_native_stage = 4;
+        hash_for_each(cm_timerfds, bucket, record, node)
+            if (record->busy || record->numerator != 1 || record->denominator != 1)
+                return -EBUSY;
+    }
     result = cm_native_collect(tx);
     if (result)
         return result;
@@ -480,16 +498,27 @@ static int cm_native_commit(void *argument)
             (record->ctx->settime_flags & TFD_TIMER_ABSTIME);
     }
     cm_wallclock_last_notify = now;
+    tx->mono_after_ns = ktime_get();
     return 0;
 }
 
 /* Called before unregistering hooks; the hardware clock and date stay intact. */
 static int cm_native_run(bool apply)
 {
-    struct cm_native_transaction tx = { .apply = apply };
+    struct cm_native_transaction tx = {
+        .apply = apply, .mono_before_ns = -1, .mono_after_ns = -1,
+        .sf_mono_ns = -1, .hwc_mono_ns = -1,
+    };
     int result, attempt;
 
     mutex_lock(&cm_shadow_control);
+    pr_info("madeinheaven: display handoff begin apply=%u refresh=%u sf_pid=%d hwc_pid=%d mono_ns=%lld wall_ns=%lld\n",
+            apply, READ_ONCE(cm_refresh_enabled), pid_nr(cm_display_sf), pid_nr(cm_display_hwc),
+            ktime_get(), ktime_get_real());
+    if (!READ_ONCE(cm_native_unload_guard)) {
+        result = 0;
+        goto done;
+    }
     result = cm_native_ready;
     if (result)
         goto done;
@@ -516,6 +545,8 @@ static int cm_native_run(bool apply)
         result = stop_machine(cm_native_commit, &tx, NULL);
         if (result != -EBUSY)
             break;
+        if (apply)
+            cm_device_retime();
         usleep_range(1000, 2000);
     }
     cm_native_last_delta = tx.delta;
@@ -530,7 +561,16 @@ static int cm_native_run(bool apply)
     vfree(tx.patch);
 done:
     cm_native_result = result;
+    if (!result && apply)
+        cm_native_unpin();
     mutex_unlock(&cm_shadow_control);
+    pr_info("madeinheaven: display handoff end apply=%u result=%d delta_ns=%lld mono_before_ns=%lld mono_after_ns=%lld sf_last_mono_ns=%lld hwc_last_mono_ns=%lld wall_ns=%lld\n",
+            apply, result, tx.delta, tx.mono_before_ns, tx.mono_after_ns,
+            tx.sf_mono_ns, tx.hwc_mono_ns, ktime_get_real());
+    pr_info("madeinheaven: display vsync valid=%u receiver_pid=%d source_ns=%lld mapped_ns=%lld deadline_ns=%lld presentation_ns=%lld events=%lld fences=%lld rejected=%lld\n",
+            !!tx.vsync.receiver, tx.vsync.receiver, tx.vsync.source_ns, tx.vsync.mapped_ns,
+            tx.vsync.deadline_ns, tx.vsync.presentation_ns, atomic64_read(&cm_display_events),
+            atomic64_read(&cm_display_fences), atomic64_read(&cm_display_rejected));
     pr_info("madeinheaven: mtk_wdt %s result=%d fields=%u delta=%lld\n",
             !tx.wdt_fields ? "skipped" : result ? "aborted" : apply ? "applied" : "checked",
             tx.wdt_result, tx.wdt_fields, tx.delta);

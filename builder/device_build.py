@@ -22,6 +22,7 @@ from selfextract import write
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+from build_progress import Counter, counted, note
 from device_kernel import sections
 from profiles import profile, target_from_release
 
@@ -51,11 +52,13 @@ def make_installer(root, module, release, work, output):
     if not release or not release.isascii() or len(release) > 64:
         raise ValueError("unsupported target release")
     raw = verify_module(module, release, exact=True)
+    note(f"模块与 {release} 匹配，大小 {len(raw)} B", 4)
     runtime = Path(root) / "bin" / "loader-template"
     template = runtime.read_bytes()
     if template[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<HH", template, 16) != (3, 183):
         raise ValueError("invalid Stage 3 Android loader template")
     blob = zlib.compress(raw, 9)
+    note(f"模块压缩完成，{len(raw)} B → {len(blob)} B", 4)
     trailer = TRAILER.pack(MAGIC, len(blob), len(raw), zlib.crc32(raw), 0, release.encode("ascii"))
     payload = template + blob + trailer
     archive = Path(work) / "installer.tar.gz"
@@ -82,6 +85,7 @@ def make_installer(root, module, release, work, output):
         if hashlib.file_digest(f, "sha256").digest() != hashlib.file_digest(archive.open("rb"), "sha256").digest():
             raise ValueError("generated Android shell failed archive verification")
     publish_file(local, output, 0o700)
+    note(f"安装包校验通过，已写入 {Path(output).stat().st_size} B", 4)
     with Path(output).open("rb") as saved:
         return hashlib.file_digest(saved, "sha256").hexdigest()
 
@@ -125,21 +129,24 @@ def output_beside_builder(script):
 def prepare_compiler(root,work,files):
     """Stream-expand only the pinned toolchain; the phone never fetches files."""
     source=root/"llvm"
+    sizes=json.loads((root/"compiler_sizes.json").read_text(encoding="ascii"))
     target=work/"packed-compiler"
     target.mkdir()
-    for name in files:
-        print(f"[3/4] Decompressing {name}", flush=True)
+    for index, name in enumerate(files, 1):
+        meter = Counter(f"解压工具 {index}/{len(files)} {name}", sizes[name], unit="B", step=3)
         output=target/name
         with lzma.open(source/(name+".xz"),"rb") as src,output.open("wb") as out:
-            shutil.copyfileobj(src,out,1<<20)
+            while chunk := src.read(1 << 20):
+                out.write(chunk)
+                if out.tell() < sizes[name]:
+                    meter.update(out.tell())
         output.chmod(0o700 if name in files[:2] else 0o644)
-        print(f"[3/4] OK {name} ({output.stat().st_size / (1 << 20):.1f} MiB)", flush=True)
+        meter.update(output.stat().st_size, final=True)
     (target/"ld.lld").symlink_to("lld")
     resource=target/"resource"
     resource.mkdir()
-    print("[3/4] Unpacking Clang resource headers", flush=True)
     with tarfile.open(source/"resource.tar.xz","r:xz") as tf:
-        tf.extractall(resource,filter="data")
+        tf.extractall(resource, members=counted("已解包 Clang 头文件归档", tf, step=3), filter="data")
     return target
 
 

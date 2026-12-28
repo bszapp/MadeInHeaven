@@ -46,8 +46,12 @@ static int cm_posix_return(struct kretprobe_instance *instance, struct pt_regs *
     if ((int)regs->regs[0] || !call->value)
         return 0;
     state = cm_current_shadow_state();
-    if (!calendar && !state.active)
+    if (!calendar && !state.active) {
+#ifndef MIH_CLOCK_ABI
+        cm_display_observe_mono(call->clock, call->value);
+#endif
         return 0;
+    }
     if (!timespec64_valid_strict(call->value))
         goto rejected;
     value = timespec64_to_ns(call->value);
@@ -79,6 +83,9 @@ static int cm_posix_return(struct kretprobe_instance *instance, struct pt_regs *
         check_add_overflow(value, offset, &value))
         goto rejected;
     *call->value = ns_to_timespec64(value);
+#ifndef MIH_CLOCK_ABI
+    cm_display_observe_mono(call->clock, call->value);
+#endif
     atomic64_inc(&cm_compat_reads);
     return 0;
 rejected:

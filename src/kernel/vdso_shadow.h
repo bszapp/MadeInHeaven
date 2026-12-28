@@ -65,6 +65,26 @@ static atomic64_t cm_publish_rejected = ATOMIC64_INIT(0);
 static void cm_device_retime(void);
 static int cm_ui_request_unload(void);
 static void cm_ui_cancel_unload(void);
+#ifndef MIH_CLOCK_ABI
+static bool cm_native_unload_guard;
+
+/* The misc file holds another reference while a command is in flight. */
+static void cm_native_pin(void)
+{
+    if (!READ_ONCE(cm_native_unload_guard)) {
+        __module_get(THIS_MODULE);
+        WRITE_ONCE(cm_native_unload_guard, true);
+    }
+}
+
+static void cm_native_unpin(void)
+{
+    if (READ_ONCE(cm_native_unload_guard)) {
+        WRITE_ONCE(cm_native_unload_guard, false);
+        module_put(THIS_MODULE);
+    }
+}
+#endif
 
 static bool cm_wallclock(clockid_t clock)
 {
@@ -99,7 +119,7 @@ static bool cm_shadow_offset(const struct cm_shadow_state *state, s64 real_ns,
     mapped_offset = (__int128)state->offset_ns + scaled - elapsed;
     if (mapped_offset < S64_MIN || mapped_offset > S64_MAX)
         return false;
-    *offset = mapped_offset;
+    *offset = state->recovering ? min_t(s64, mapped_offset, 0) : mapped_offset;
     return true;
 }
 
@@ -131,6 +151,7 @@ static struct cm_shadow_state cm_physical_state(struct cm_shadow_state state)
 /* Present the independent calendar mapping to existing deadline arithmetic. */
 static struct cm_shadow_state cm_wallclock_state(struct cm_shadow_state state)
 {
+    state.recovering = false;
     state.generation = state.wallclock_generation;
     state.anchor_ns = state.wallclock_anchor_ns;
     state.offset_ns = state.wallclock_offset_ns;
@@ -188,6 +209,10 @@ static int cm_shadow_change(s64 numerator, u64 denominator)
         kfree(segment);
         return -ERANGE;
     }
+#ifndef MIH_CLOCK_ABI
+    if (!cm_rate_is_one(numerator, denominator) || offset || calendar_offset)
+        cm_native_pin();
+#endif
     segment->state = old;
     cm_shadow_state.offset_ns = offset;
     cm_shadow_state.anchor_ns = now;
@@ -237,6 +262,10 @@ static int cm_wallclock_change(bool real, bool reset)
         kfree(segment);
         return -ERANGE;
     }
+#ifndef MIH_CLOCK_ABI
+    if (offset)
+        cm_native_pin();
+#endif
     segment->state = cm_shadow_state;
     cm_shadow_state.wallclock_anchor_ns = now;
     cm_shadow_state.wallclock_offset_ns = offset;
@@ -424,7 +453,7 @@ static ssize_t madeinheaven_shadow_read(struct file *file, char __user *buffer,
                      "active=%u\nrate=%lld/%llu\noffset_ns=%lld\n"
                      "offset_valid=%u\nentries=%lld\nmapped=%lld\nreturns=%lld\n"
                      "missed=%lu\nrejected=%lld\nrecovering=%u\nunload_ready=%u\n"
-                     "unload_guard=0\nrate_limits=nonnegative\nrate_format=s64/u64\n"
+                     "unload_guard=%u\nrate_limits=nonnegative\nrate_format=s64/u64\n"
                      "restore_policy=rate1_preserve_offset\n"
                      "wallclock_real=%u\nwallclock_offset_ns=%lld\n"
                      "wallclock_offset_valid=%u\nwallclock_reset_policy=date_only_preserve_runtime\n"
@@ -444,9 +473,9 @@ static ssize_t madeinheaven_shadow_read(struct file *file, char __user *buffer,
                      atomic64_read(&cm_shadow_returns), READ_ONCE(cm_shadow_probe.nmissed),
                      atomic64_read(&cm_shadow_rejected), state.recovering,
 #ifdef MIH_CLOCK_ABI
-                     (unsigned int)(!state.active && !calendar_offset),
+                     (unsigned int)(!state.active && !calendar_offset), 0U,
 #else
-                     1U,
+                     !READ_ONCE(cm_native_unload_guard), READ_ONCE(cm_native_unload_guard),
 #endif
                      state.wallclock_real, calendar_offset, calendar_valid,
                      atomic64_read(&cm_compat_reads),
@@ -495,11 +524,15 @@ static ssize_t cm_shadow_execute(char *command, size_t length)
         result = cm_native_run(false);
         return result ? result : length;
     }
+#endif
     if (!strcmp(text, "handoff")) {
+#ifndef MIH_CLOCK_ABI
         result = cm_native_handoff();
         return result ? result : length;
-    }
+#else
+        return length;
 #endif
+    }
     if (!strncmp(text, "ui service ", 11)) {
         int number;
         result = kstrtoint(text + 11, 10, &number);

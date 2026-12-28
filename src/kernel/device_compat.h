@@ -277,7 +277,7 @@ static void cm_device_retime(void)
     s64 now = ktime_get();
     bool notify = READ_ONCE(cm_timerfd_layout_valid) &&
         (READ_ONCE(cm_wallclock_notify_pending) ||
-         (state.wallclock_real &&
+         (state.wallclock_real && !state.recovering &&
           !cm_rate_is_one(state.numerator, state.denominator) &&
           now - cm_wallclock_last_notify >= NSEC_PER_SEC));
     unsigned int notified = 0;

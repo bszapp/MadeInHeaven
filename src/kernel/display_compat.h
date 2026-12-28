@@ -9,13 +9,43 @@
 #include <net/sock.h>
 #include <uapi/linux/sync_file.h>
 
+#ifdef MIH_CLOCK_ABI
 static bool cm_refresh_enabled = true;
+#else
+/* The native handoff needs a verified compositor clock before opting in. */
+static bool cm_refresh_enabled;
+#endif
 static struct pid *cm_display_sf, *cm_display_hwc;
 static bool cm_audio_physical_pid(const struct pid *pid);
 static atomic64_t cm_display_native_calls = ATOMIC64_INIT(0);
 static atomic64_t cm_display_events = ATOMIC64_INIT(0);
 static atomic64_t cm_display_fences = ATOMIC64_INIT(0);
 static atomic64_t cm_display_rejected = ATOMIC64_INIT(0);
+
+#ifndef MIH_CLOCK_ABI
+/* Last observations for native handoff. Never print or wait in a probe. */
+struct cm_vsync_sample {
+    s64 source_ns, mapped_ns, deadline_ns, presentation_ns;
+    pid_t receiver;
+};
+static struct cm_vsync_sample cm_last_vsync;
+static atomic_t cm_vsync_busy = ATOMIC_INIT(0);
+static s64 cm_sf_mono_ns = -1, cm_hwc_mono_ns = -1;
+
+static __always_inline void cm_display_observe_mono(clockid_t clock,
+                                                    const struct timespec64 *value)
+{
+    struct pid *pid;
+
+    if (clock != CLOCK_MONOTONIC)
+        return;
+    pid = task_tgid(current);
+    if (pid && pid == READ_ONCE(cm_display_sf) && timespec64_valid_strict(value))
+        WRITE_ONCE(cm_sf_mono_ns, timespec64_to_ns(value));
+    else if (pid && pid == READ_ONCE(cm_display_hwc) && timespec64_valid_strict(value))
+        WRITE_ONCE(cm_hwc_mono_ns, timespec64_to_ns(value));
+}
+#endif
 
 static bool cm_display_physical_pid(const struct pid *pid)
 {
@@ -115,7 +145,11 @@ static int cm_display_recv_return(struct kretprobe_instance *instance,
                                   struct pt_regs *regs)
 {
     struct cm_display_recv_call *call = (void *)instance->data;
-    struct cm_shadow_state state = cm_shadow_snapshot(), segment;
+    struct cm_shadow_state state = cm_shadow_snapshot();
+    struct cm_shadow_state segment;
+#ifndef MIH_CLOCK_ABI
+    s64 source_ns;
+#endif
     struct cm_display_event event;
     long length = regs->regs[0];
     size_t at;
@@ -132,6 +166,9 @@ static int cm_display_recv_return(struct kretprobe_instance *instance,
             goto rejected;
         if (event.type != CM_DISPLAY_VSYNC && event.type != CM_DISPLAY_MODE)
             continue;
+#ifndef MIH_CLOCK_ABI
+        source_ns = event.timestamp;
+#endif
         segment = cm_shadow_at(state, event.timestamp);
         if (!cm_display_timestamp(state, &event.timestamp))
             goto rejected;
@@ -153,6 +190,19 @@ static int cm_display_recv_return(struct kretprobe_instance *instance,
         if (__copy_to_user_inatomic(output, &event, sizeof(event)))
             goto rejected;
         atomic64_inc(&cm_display_events);
+#ifndef MIH_CLOCK_ABI
+        if (event.type == CM_DISPLAY_VSYNC &&
+            !atomic_cmpxchg(&cm_vsync_busy, 0, 1)) {
+            i = event.data.vsync.preferred;
+            cm_last_vsync = (struct cm_vsync_sample) {
+                .source_ns = source_ns, .mapped_ns = event.timestamp,
+                .deadline_ns = event.data.vsync.timeline[i].deadline,
+                .presentation_ns = event.data.vsync.timeline[i].presentation,
+                .receiver = current->tgid,
+            };
+            atomic_set_release(&cm_vsync_busy, 0);
+        }
+#endif
     }
     pagefault_enable();
     return 0;
@@ -292,6 +342,7 @@ static int cm_display_start(void)
 static int cm_display_status(char *buffer, size_t size)
 {
     unsigned long missed = 0;
+    bool enabled = READ_ONCE(cm_refresh_enabled);
 #if MIH_HAVE_DISPLAY
     unsigned int i;
 
@@ -300,11 +351,12 @@ static int cm_display_status(char *buffer, size_t size)
                   READ_ONCE(cm_display_probes[i].kp.nmissed);
 #endif
     return scnprintf(buffer, size,
-                     "refresh_compensation=%u\ndisplay_backend=physical-compositor-mapped-vsync\n"
+                     "refresh_compensation=%u\ndisplay_backend=%s\n"
                      "display_surfaceflinger_pid=%d\ndisplay_hwc_pid=%d\n"
                      "display_native_calls=%lld\ndisplay_events_mapped=%lld\n"
                      "display_fences_mapped=%lld\ndisplay_rejected=%lld\ndisplay_missed=%lu\n",
-                     READ_ONCE(cm_refresh_enabled), pid_nr(cm_display_sf), pid_nr(cm_display_hwc),
+                     enabled, enabled ? "physical-compositor-mapped-vsync" : "shared-runtime-compositor",
+                     pid_nr(cm_display_sf), pid_nr(cm_display_hwc),
                      atomic64_read(&cm_display_native_calls), atomic64_read(&cm_display_events),
                      atomic64_read(&cm_display_fences), atomic64_read(&cm_display_rejected), missed);
 }

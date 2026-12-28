@@ -39,9 +39,17 @@ static int __init madeinheaven_init(void)
 
     if (result)
         return result;
+#ifndef MIH_CLOCK_ABI
+    if (cm_initial_offset_ns)
+        cm_native_pin();
+#endif
     result = misc_register(&madeinheaven_device);
-    if (result)
+    if (result) {
+#ifndef MIH_CLOCK_ABI
+        cm_native_unpin();
+#endif
         madeinheaven_shadow_stop();
+    }
     if (!result)
         pr_info("madeinheaven: clock backend loaded\n");
     if (!result)
@@ -51,14 +59,6 @@ static int __init madeinheaven_init(void)
 
 static void __exit madeinheaven_exit(void)
 {
-#ifndef MIH_CLOCK_ABI
-    if (cm_shadow_registered) {
-        int result = cm_native_handoff();
-
-        if (result)
-            pr_err("madeinheaven: unloading with incomplete native handoff: %d\n", result);
-    }
-#endif
     cm_ui_stop();
     misc_deregister(&madeinheaven_device);
     madeinheaven_shadow_stop();

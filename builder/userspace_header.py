@@ -10,7 +10,7 @@ assets=[
     ("madeinheaven-ui-106.dex", "ui/madeinheaven-ui-106.dex", 0o444, False, None),
     ("libmadeinheaven_ui-106.so","ui/libmadeinheaven_ui-106.so",0o444,False,None),
     ("madeinheaven-audio-loader","native/madeinheaven-audio-loader",0o700,False,None),
-    ("libmadeinheaven_audio-67.so","native/libmadeinheaven_audio-67.so",0o444,False,None),
+    ("libmadeinheaven_audio-68.so","native/libmadeinheaven_audio-68.so",0o444,False,None),
     ("runtime-policy-103.txt","src/loader/runtime-policy-103.txt",0o600,False,None),
     ("lucide-LICENSE","src/ui/java/org/madeinheaven/overlay/lucide-LICENSE",0o444,False,None),
     ("madeinheaven-ui-loader-104","ui/madeinheaven-ui-loader",0o755,True,"u:object_r:madeinheaven_ui_exec:s0"),

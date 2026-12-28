@@ -79,7 +79,7 @@ jobs:
           set +o pipefail
           yes | sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018'
 
-      - name: Build and verify the two scripts
+      - name: Build and verify the KMI builder
         env:
           KMI: ${{ matrix.kmi }}
         run: |
@@ -88,15 +88,29 @@ jobs:
           for prefix in builder/*_prefix.sh; do sh -n "$prefix"; done
           sh ./build.sh --target "$KMI"
           test -s "build/outputs/$KMI-builder.sh"
-          test -s "build/outputs/$KMI-catch.sh"
 
-      - name: Upload verified scripts
+      - name: Upload verified builder
         uses: actions/upload-artifact@v4
         with:
           name: release-assets-${{ matrix.kmi }}
-          path: |
-            build/outputs/${{ matrix.kmi }}-builder.sh
-            build/outputs/${{ matrix.kmi }}-catch.sh
+          path: build/outputs/${{ matrix.kmi }}-builder.sh
+          if-no-files-found: error
+          retention-days: 30
+
+      # The collector has no KMI-specific inputs. Build it on one matrix runner.
+      - name: Build and verify the shared collector
+        if: matrix.kmi == 'android12-5.10'
+        run: |
+          set -euo pipefail
+          sh ./build.sh --catch-only
+          test -s build/outputs/catch.sh
+
+      - name: Upload verified shared collector
+        if: matrix.kmi == 'android12-5.10'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-catch
+          path: build/outputs/catch.sh
           if-no-files-found: error
           retention-days: 30
 
@@ -130,13 +144,14 @@ jobs:
           targets=(android12-5.10 android13-5.10 android13-5.15 android14-5.15 android14-6.1 android15-6.6 android16-6.12)
           files=()
           for kmi in "${targets[@]}"; do
-            for suffix in builder catch; do
-              file="build/outputs/$kmi-$suffix.sh"
-              [[ -f "$file" && ! -L "$file" && -s "$file" ]]
-              files+=("$file")
-            done
+            file="build/outputs/$kmi-builder.sh"
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+            files+=("$file")
           done
-          [[ ${#files[@]} -eq 14 ]]
+          file=build/outputs/catch.sh
+          [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+          files+=("$file")
+          [[ ${#files[@]} -eq 8 ]]
           args=(--repo "$GITHUB_REPOSITORY" --title "$TITLE" --target "$GITHUB_SHA" --notes "Built from commit $GITHUB_SHA.")
           if [[ "$PRERELEASE" == true ]]; then
             args+=(--prerelease)

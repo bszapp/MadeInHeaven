@@ -187,9 +187,11 @@ int main(int argc, char **argv)
     uint64_t deadline = cm_physical_ns() + 60000000000ULL;
     do {
         if (!cm_read_status(text, sizeof(text))) {
-            if (cm_value(text, "ui_helper_result=0") && cm_value(text, "ui_state=1") &&
-                cm_value(text, "audio_attached=1") && cm_value(text, "refresh_compensation=1")) {
-                puts("madeinheaven ready: expanded controls, physical UI refresh, audio sync enabled.");
+            if (cm_value(text, "ui_helper_result=0") && cm_value(text, "ui_state=1")) {
+                printf("madeinheaven ready: controls enabled, physical refresh %s, audio sync %s.\n",
+                       cm_value(text, "refresh_compensation=1") ? "enabled" : "skipped",
+                       cm_value(text, "audio_attached=1") && cm_value(text, "audio_enabled=1") ?
+                           "enabled" : "skipped");
                 result = 0; goto done;
             }
             const char *helper = strstr(text, "\nui_helper_result=");

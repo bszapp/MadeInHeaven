@@ -235,7 +235,7 @@ static int cm_sonic_load(void)
     if (cm_sonic.flush) return 0;
     cm_sonic = (struct cm_sonic_api){
         .create = sonicCreateStream, .destroy = sonicDestroyStream,
-        .speed = sonicSetSpeed, .pitch = sonicSetPitch, .rate = sonicSetRate,
+        .speed = sonicSetLiveSpeed, .pitch = sonicSetPitch, .rate = sonicSetRate,
         .quality = sonicSetQuality, .write = sonicWriteFloatToStream,
         .read = sonicReadFloatFromStream, .available = sonicSamplesAvailable,
         .flush = sonicFlushStream,
@@ -563,6 +563,7 @@ static int cm_hook_write(void *hal, const void *buffer, size_t bytes, size_t *wr
         atomic_fetch_add(&stream->bypass_calls, 1);
         if (enabled) atomic_fetch_add(&cm_unsupported, 1);
         if (stream->processing) {
+            cm_sonic.speed(stream->sonic, 1.f);
             cm_sonic.flush(stream->sonic);
             result = cm_drain(stream);
             if (result) goto done;
@@ -596,12 +597,30 @@ static int cm_hook_write(void *hal, const void *buffer, size_t bytes, size_t *wr
     }
     result = cm_drain(stream);
     if (result) goto done;
-    cm_segment(stream, speed);
-    stream->processing = true; stream->speed = speed;
-    cm_sonic.speed(stream->sonic, (float)speed);
     while (*written < bytes) {
         size_t frames = (bytes - *written) / stream->frame_bytes;
-        if (frames > CM_BLOCK) frames = CM_BLOCK;
+        /* Pace by output duration. At 0.01x a single 1024-frame input batch
+         * otherwise blocks the HAL for over two seconds even at 48 kHz. */
+        if (*written) {
+            if (!atomic_load(&cm_installed) || cm_wire(&wire) ||
+                !(wire.flags & CM_AUDIO_ENABLED)) {
+                speed = 1.;
+            } else if (wire.numerator <= 0) {
+                atomic_fetch_add(&cm_unsupported, 1);
+                break;
+            } else {
+                speed = (double)wire.numerator / wire.denominator;
+            }
+        }
+        if (!*written || stream->speed != speed) {
+            cm_segment(stream, speed);
+            stream->processing = true;
+            stream->speed = speed;
+            cm_sonic.speed(stream->sonic, (float)speed);
+        }
+        size_t limit = speed < 1. ? (size_t)(CM_BLOCK * speed) : CM_BLOCK;
+        if (!limit) limit = 1;
+        if (frames > limit) frames = limit;
         cm_decode(stream->input, (const unsigned char *)buffer + *written,
                    frames * stream->channels, stream->properties.format);
         if (!cm_sonic.write(stream->sonic, stream->input, (int)frames)) {

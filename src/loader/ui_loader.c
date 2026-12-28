@@ -47,6 +47,20 @@ static int cm_node_command(const char *text)
     return 0;
 }
 
+static int cm_read_node_status(char *text, size_t capacity)
+{
+    int fd = open("/dev/madeinheaven", O_RDONLY | O_CLOEXEC);
+    ssize_t size;
+    if (fd < 0) return -1;
+    size = read(fd, text, capacity - 1);
+    close(fd);
+    if (size <= 0) return -1;
+    text[size] = 0;
+    return 0;
+}
+
+#include "display_handoff.h"
+
 static int cm_install_file(const char *source, const char *destination,
                            const char *label, mode_t mode)
 {
@@ -87,11 +101,28 @@ static int cm_audio_action(pid_t number, const char *action)
     if (!child) {
         snprintf(pid, sizeof(pid), "%d", number);
         execl(CM_UI_HOME "madeinheaven-audio-loader", "madeinheaven-audio-loader", pid,
-              "/dev/madeinheaven_audio-67.so", action, NULL);
+              "/dev/madeinheaven_audio-68.so", action, NULL);
         _exit(127);
     }
     if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) return -1;
     return WEXITSTATUS(status);
+}
+
+static int cm_start_audio(pid_t audio, pid_t backend)
+{
+    char command[96];
+    if (!audio || cm_install_file(CM_UI_HOME "libmadeinheaven_audio-68.so",
+                                  "/dev/madeinheaven_audio-68.so",
+                                  "u:object_r:system_lib_file:s0", 0444)) return -1;
+    snprintf(command, sizeof(command), "audio service %d", audio);
+    if (cm_node_command(command)) return -1;
+    if (backend) {
+        snprintf(command, sizeof(command), "audio backend %d", backend);
+        if (cm_node_command(command)) return -1;
+    }
+    int result = cm_audio_action(audio, "install");
+    printf("audio_install=%d\n", result);
+    return result ? result : cm_node_command("audio on");
 }
 
 static int cm_prepare_timerfd(void)
@@ -100,18 +131,11 @@ static int cm_prepare_timerfd(void)
     struct itimerspec current;
     char status[4096];
     int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
-    ssize_t size;
     if (fd < 0) return -1;
     int result = timerfd_settime(fd, 0, &timer, NULL);
     if (!result) result = timerfd_gettime(fd, &current);
     close(fd);
-    if (result) return -1;
-    fd = open("/dev/madeinheaven", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    size = read(fd, status, sizeof(status) - 1);
-    close(fd);
-    if (size <= 0) return -1;
-    status[size] = 0;
+    if (result || cm_read_node_status(status, sizeof(status))) return -1;
     if (!strstr(status, "timerfd_layout_valid=1\n")) {
         fprintf(stderr, "timerfd layout validation incomplete\n");
         return -1;
@@ -174,7 +198,7 @@ int main(int argc, char **argv)
     char *arguments[] = { argv[0], number, "/dev/libmadeinheaven_ui-106.so", NULL, NULL };
     pid_t system, audio, backend;
     int fd, result;
-    bool start, unload;
+    bool start, unload, stopping_ui = false, native = false, audio_attached = false;
     if (argc != 2 || (strcmp(argv[1], "start") && strcmp(argv[1], "stop") &&
                      strcmp(argv[1], "unload"))) return 2;
     start = !strcmp(argv[1], "start");
@@ -190,61 +214,93 @@ int main(int argc, char **argv)
     audio = cm_find_process("audioserver");
     backend = cm_find_process("android.hardware.audio.service.mediatek");
     printf("system=%d audio=%d backend=%d\n", system, audio, backend);
-    if (!system) {
-        if (unload) cm_node_command("ui unload cancel");
-        return 1;
-    }
+    if (!system && !unload) return 1;
     if (start) {
-        if (!audio) { fprintf(stderr, "audioserver not found\n"); return 1; }
         if (cm_install_file(CM_UI_HOME "libmadeinheaven_ui-106.so", "/dev/libmadeinheaven_ui-106.so",
                              "u:object_r:system_lib_file:s0", 0444) ||
             cm_install_file(CM_UI_HOME "madeinheaven-ui-106.dex", "/dev/madeinheaven-ui-106.dex",
-                             "u:object_r:system_file:s0", 0444) ||
-            cm_install_file(CM_UI_HOME "libmadeinheaven_audio-67.so", "/dev/madeinheaven_audio-67.so",
-                             "u:object_r:system_lib_file:s0", 0444)) return 1;
+                             "u:object_r:system_file:s0", 0444)) return 1;
         if (chown("/dev/madeinheaven", 0, 1005) || chmod("/dev/madeinheaven", 0640) ||
             setxattr("/dev/madeinheaven", "security.selinux", label, strlen(label) + 1, 0)) return 1;
         if (cm_prepare_timerfd()) return 1;
         snprintf(command, sizeof(command), "ui service %d", system);
         if (cm_node_command(command)) return 1;
-        snprintf(command, sizeof(command), "audio service %d", audio);
-        if (cm_node_command(command)) return 1;
-        if (backend) {
-            snprintf(command, sizeof(command), "audio backend %d", backend);
-            if (cm_node_command(command)) return 1;
+        if (cm_start_audio(audio, backend)) {
+            cm_node_command("audio off");
+            puts("audio sync unavailable, continuing with display and controls");
         }
-        result = cm_audio_action(audio, "install");
-        printf("audio_install=%d\n", result);
-        if (result || cm_node_command("audio on")) return 1;
-        if (cm_node_command("refresh on") || cm_node_command("wallclock on")) return 1;
+        char status[4096];
+        if (cm_read_node_status(status, sizeof(status))) return 1;
+        native = !strncmp(status, "backend=vdso-syscall-compat\n",
+                          sizeof("backend=vdso-syscall-compat\n") - 1);
+        if ((native && !cm_sf_ready(status)) || cm_node_command("refresh on")) {
+            puts("display compensation skipped, keeping the shared runtime clock");
+        }
+        if (cm_node_command("wallclock on")) return 1;
     }
     snprintf(number, sizeof(number), "%d", system);
-    if (unload && cm_node_command("restore")) goto unload_failed;
-    arguments[3] = start ? "start" : "stop";
-    result = cm_ui_inject_main(4, arguments);
     if (!start) {
-        if (result || cm_wait_ui_stopped(system)) {
+        char status[4096];
+        if (!cm_read_node_status(status, sizeof(status))) {
+            native = unload && !strncmp(status, "backend=vdso-syscall-compat\n",
+                                        sizeof("backend=vdso-syscall-compat\n") - 1);
+            audio_attached = strstr(status, "\naudio_attached=1\n") != NULL;
+        } else if (unload) goto unload_failed;
+        else audio_attached = true;
+    }
+    if (unload) {
+        if (native) {
+            puts("Checking native clock handoff before removing optional services");
+            if (cm_node_command("handoff check")) goto unload_failed;
+        } else if (!system) goto unload_failed;
+        if (cm_node_command("restore") || (!native && cm_node_command("handoff")))
+            goto unload_failed;
+        puts("Removing optional services");
+        stopping_ui = system > 0;
+    }
+    arguments[3] = start ? "start" : "stop";
+    result = system ? cm_ui_inject_main(4, arguments) : 0;
+    if (!start) {
+        if (native && result)
+            fprintf(stderr, "UI helper returned %d; checking for remaining controls\n", result);
+        if ((!native && result) || (system && cm_wait_ui_stopped(system))) {
             fprintf(stderr, "UI removal did not finish: %s\n", strerror(errno));
             if (unload) goto unload_failed;
             return 1;
         }
+        /* Keep mapping the HAL presentation timestamps through the clock
+         * commit. Releasing it first can expose one old-clock sample. */
+        uint64_t before = cm_physical_ns();
+        if (native && cm_sf_handoff()) goto unload_failed;
+        uint64_t committed = cm_physical_ns();
         cm_node_command("audio off");
-        int release = audio ? cm_audio_action(audio, "release") : 0;
+        int release = audio && audio_attached ? cm_audio_action(audio, "release") : 0;
         printf("audio_release=%d\n", release);
         if (release) {
             if (unload) goto unload_failed;
             return 1;
         }
         if (unload) {
+            uint64_t released = cm_physical_ns();
             if (cm_delete_module()) goto unload_failed;
+            if (native) {
+                uint64_t removed = cm_physical_ns();
+                printf("native_handoff_us=%llu audio_release_us=%llu module_remove_us=%llu\n",
+                       (unsigned long long)((committed - before) / 1000),
+                       (unsigned long long)((released - committed) / 1000),
+                       (unsigned long long)((removed - released) / 1000));
+            }
             puts("madeinheaven unloaded; framework UI and audio hooks released");
+            result = 0;
         }
     }
     printf("ui_injection_result=%d\n", result);
     return result;
 unload_failed:
+    if (native) cm_node_command("restore");
     cm_node_command("ui unload cancel");
     fprintf(stderr, "unload failed; module kept loaded, see this log\n");
+    if (!stopping_ui) return 1;
     /* Bring the controls back without restarting any Android service. */
     arguments[3] = "start";
     snprintf(number, sizeof(number), "%d", system);

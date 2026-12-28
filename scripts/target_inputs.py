@@ -1,6 +1,7 @@
 """Resolve build data from the current Android boot image or a matching vmlinux."""
 import argparse
 import ctypes
+import io
 import zlib
 import json
 import mmap
@@ -13,6 +14,9 @@ import sys
 import tarfile
 import time
 from contextlib import contextmanager
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from build_progress import Counter, counted, enable_elf_messages, note
 
 MiB = 1 << 20
 PARTS = (Path("/dev/block/by-name"), Path("/dev/block/bootdevice/by-name"))
@@ -71,7 +75,7 @@ def report_live_hooks(release, config, legacy, features):
     found = set()
     try:
         with Path("/proc/kallsyms").open(encoding="ascii", errors="replace") as lines:
-            for line in lines:
+            for line in counted("已检查运行内核符号", lines, unit="行"):
                 fields = line.split()
                 if len(fields) >= 3 and (fields[2] in wanted or fields[2] in aliases):
                     found.add(fields[2])
@@ -104,6 +108,8 @@ def extract_boot_kernel(src, dst):
         if page not in (2048, 4096, 8192, 16384, 32768, 65536) or not 64 <= size <= 128 * MiB:
             raise ValueError("unexpected boot kernel size/alignment")
         handle.seek(page)
+        total = size
+        meter = Counter(f"读取 boot v{version} 内核镜像", total, unit="B")
         with open(dst, "wb") as out:
             while size:
                 data = handle.read(min(size, MiB))
@@ -111,6 +117,42 @@ def extract_boot_kernel(src, dst):
                     raise ValueError("truncated boot kernel")
                 out.write(data)
                 size -= len(data)
+                meter.update(total - size, final=not size)
+
+
+def decompress_gzip(data):
+    decoder = zlib.decompressobj(31)
+    meter = Counter("gzip 已解压内核", unit="B")
+    with io.BytesIO() as raw:
+        for start in range(0, len(data), MiB):
+            raw.write(decoder.decompress(data[start:start + MiB], 128 * MiB + 1 - raw.tell()))
+            if raw.tell() > 128 * MiB:
+                break
+            meter.update(raw.tell(), final=decoder.eof)
+            if decoder.eof:
+                return raw.getvalue()
+    raise ValueError("truncated gzip kernel or decompressed size exceeds limit")
+
+
+def decompress_lz4(tool, source, decoded):
+    meter = Counter("LZ4 已解压内核", unit="B")
+    command = [tool, "-d", "-f", str(source), str(decoded)]
+    with subprocess.Popen(command) as proc:
+        while True:
+            try:
+                status = proc.wait(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                if decoded.is_file():
+                    meter.update(decoded.stat().st_size)
+    if status:
+        raise subprocess.CalledProcessError(status, command)
+    size = decoded.stat().st_size
+    if size > 128 * MiB:
+        raise ValueError("decompressed kernel exceeds size bound")
+    meter.update(size, final=True)
+    return decoded.read_bytes()
+
 
 def pattern_offset(data, sequence, align, exec_ranges):
     found = []
@@ -171,7 +213,9 @@ def symbols_from_elf(elf):
     strings = elf.get_section(table["sh_link"]).data()
     raw = table.data()
     symbols = {}
-    for idx, info, other, section, address, size in struct.iter_unpack("<IBBHQQ", raw):
+    entries = struct.Struct("<IBBHQQ")
+    rows = counted("筛选 ELF 符号", entries.iter_unpack(raw), len(raw) // entries.size)
+    for idx, info, other, section, address, size in rows:
         if not idx or not address or not section or not strings.startswith(
             (b"__ksymtab_", b"__start___", b"__stop___", b"vdso_", b"vdso32_", b"__start_BTF", b"__stop_BTF"), idx
         ):
@@ -199,7 +243,8 @@ def get_crc_map(symbols, handle, segments, relative=False):
         raw = va_read(handle, segments, crc, cend-crc)
         syms = va_read(handle, segments, table, end-table)
         named = {v: k.removeprefix("__ksymtab_") for k,v in symbols.items() if k.startswith("__ksymtab_")}
-        for i, (value,) in enumerate(struct.iter_unpack("<I", raw)):
+        rows = counted(f"校验 __ksymtab{group} 导出和 CRC", struct.iter_unpack("<I", raw), len(raw) // 4)
+        for i, (value,) in enumerate(rows):
             if relative:
                 displacement = struct.unpack_from("<i", raw, 4 * i)[0]
                 address = crc + 4 * i + displacement
@@ -342,7 +387,7 @@ def unpack_headers(archive, output):
     if not hasattr(tarfile,"data_filter"):
         raise ValueError("Python with tarfile.data_filter (Python 3.12+) required")
     with tarfile.open(archive, "r:*") as tar:
-        tar.extractall(output, filter="data")
+        tar.extractall(output, members=counted("已解包内核头文件归档", tar), filter="data")
     nested = output/"kernel-headers"
     if nested.is_dir() and not (output/"include").exists():
         for entry in nested.iterdir():
@@ -480,25 +525,20 @@ def main():
         from vmlinux_to_elf.core.elf_symbolizer import ElfSymbolizer
         from vmlinux_to_elf.core.vmlinuz_decompressor import obtain_raw_kernel_from_file
         image = work/"vmlinux.elf"
-        print("[2/4] Reading and decompressing kernel image", flush=True)
         data = unpacked.read_bytes()
         if data[:2] == b"\x1f\x8b":
-            decoder = zlib.decompressobj(31)
-            raw = decoder.decompress(data, 128*MiB+1)
-            if len(raw) > 128*MiB or not decoder.eof:
-                raise ValueError("truncated gzip kernel or decompressed size exceeds limit")
-            data = raw
+            note(f"解压 gzip 内核镜像，输入 {len(data)} B")
+            data = decompress_gzip(data)
         elif data[:4] in (b"\x02\x21\x4c\x18", b"\x04\x22\x4d\x18") and os.environ.get("MIH_EMBEDDED_LZ4"):
-            decoded = work/"Image.raw"
-            subprocess.run([os.environ["MIH_EMBEDDED_LZ4"], "-d", "-f",
-                            str(unpacked), str(decoded)], check=True)
-            if decoded.stat().st_size > 128*MiB:
-                raise ValueError("decompressed kernel exceeds size bound")
-            data = decoded.read_bytes()
+            note(f"解压 LZ4 内核镜像，输入 {len(data)} B")
+            data = decompress_lz4(os.environ["MIH_EMBEDDED_LZ4"], unpacked, work/"Image.raw")
         elif data[56:60] != b"ARM\x64":
+            note(f"识别内核压缩格式，输入 {len(data)} B")
             data = obtain_raw_kernel_from_file(data)
-        with progress(f"recover kernel symbols and rebuild ELF ({len(data)/MiB:.1f} MiB image)"):
+        enable_elf_messages()
+        with progress(f"重建 ELF，原始内核 {len(data)} B"):
             ElfSymbolizer(data, str(image), elf_machine=183, bit_size=64)
+        note(f"已生成 {image.name}，大小 {image.stat().st_size} B")
     report = resolve(image, release, page_size, work,
                      "#define CONFIG_MODULE_REL_CRCS 1" in config, require_vdso=not a.exports_only,
                      config=config, live=not a.offline_release)

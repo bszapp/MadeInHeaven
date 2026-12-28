@@ -7,6 +7,7 @@
 
    MadeInHeaven changes, 2026-12-06: retain fractional pitch-period sample counts,
    account for flush padding time, and propagate processing allocation errors.
+   2026-12-28: retime pending input at a live playback rate change.
 */
 
 #include "sonic.h"
@@ -288,6 +289,20 @@ float sonicGetSpeed(sonicStream stream) { return stream->speed; }
 
 /* Set the speed of the stream. */
 void sonicSetSpeed(sonicStream stream, float speed) { stream->speed = speed; }
+
+#ifdef SONIC_INTERNAL
+void sonicSetLiveSpeed(sonicStream stream, float speed) {
+  if (stream->speed == speed || !(speed > 0.0f)) return;
+  /* Keep the PCM and pitch history. Only samples already rendered belong to
+     the old speed. Averaging that speed into future writes can take seconds. */
+  stream->speed = speed;
+  stream->inputPlayTime = stream->numInputSamples * stream->samplePeriod *
+                          stream->pitch / speed;
+  stream->timeError = 0.0f;
+  stream->skipSampleRemainder = 0.0;
+  stream->insertSampleRemainder = 0.0;
+}
+#endif
 
 /* Get the pitch of the stream. */
 float sonicGetPitch(sonicStream stream) { return stream->pitch; }
